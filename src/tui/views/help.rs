@@ -11,6 +11,7 @@ use crate::update::InstallMethod;
 pub struct HelpView<'a> {
     theme: &'a Theme,
     is_replay: bool,
+    live_dns: bool,
     has_update: bool,
     scroll: u16,
 }
@@ -20,6 +21,7 @@ impl<'a> HelpView<'a> {
         Self {
             theme,
             is_replay: false,
+            live_dns: false,
             has_update: false,
             scroll: 0,
         }
@@ -29,6 +31,11 @@ impl<'a> HelpView<'a> {
         self.is_replay = is_replay;
         self
     }
+    pub fn with_live_dns(mut self, live_dns: bool) -> Self {
+        self.live_dns = live_dns;
+        self
+    }
+
     /// List the dismiss key only while an update banner is showing.
     pub fn with_update(mut self, has_update: bool) -> Self {
         self.has_update = has_update;
@@ -64,6 +71,9 @@ impl<'a> HelpView<'a> {
             bind("e", "Export to JSON"),
             bind("? h", "Show this help"),
         ];
+        if self.live_dns {
+            lines.push(bind("d", "Toggle reverse DNS for hops"));
+        }
         if self.has_update {
             lines.push(bind("u", "Dismiss update banner"));
         }

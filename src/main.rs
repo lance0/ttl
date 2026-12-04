@@ -567,6 +567,7 @@ async fn run_replay_mode(args: &Args, replay_path: &str) -> Result<()> {
             None,
             replay_state,
             None, // add_target_tx (replay mode has no live probing)
+            None, // live_dns (replay keeps recorded names)
             update::check_disabled(update::env_opt_out(), args.no_update_check, None),
         )
         .await?;
@@ -885,18 +886,6 @@ async fn run_interactive_mode(
         }
     }
 
-    // Spawn DNS worker (if enabled)
-    let dns_handle = if config.dns_enabled {
-        let dns = Arc::new(DnsLookup::new().await?);
-        Some(tokio::spawn(run_dns_worker(
-            dns,
-            sessions.clone(),
-            cancel.clone(),
-        )))
-    } else {
-        None
-    };
-
     // Spawn ASN worker (if enabled)
     let asn_handle = if config.asn_enabled {
         let asn = Arc::new(AsnLookup::new().await?);
@@ -1010,6 +999,7 @@ async fn run_interactive_mode(
         update_rx,
         None, // replay_state (live mode)
         Some(add_target_tx),
+        Some(config.dns_enabled),
         update::check_disabled(update::env_opt_out(), args.no_update_check, None),
     )
     .await?;
@@ -1033,11 +1023,6 @@ async fn run_interactive_mode(
     shutdown_log("interactive waiting for target manager");
     manager_handle.await??;
     shutdown_log("interactive target manager joined");
-    if let Some(handle) = dns_handle {
-        shutdown_log("interactive waiting for dns worker");
-        handle.await?;
-        shutdown_log("interactive dns worker joined");
-    }
     if let Some(handle) = asn_handle {
         shutdown_log("interactive waiting for asn worker");
         handle.await?;

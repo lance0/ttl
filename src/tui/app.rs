@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::export::export_json_file;
 use crate::lookup::ix::IxLookup;
+use crate::lookup::rdns::LiveDns;
 use crate::prefs::{DisplayMode, Prefs};
 #[cfg(test)]
 use crate::state::ProbeOutcome;
@@ -134,6 +135,8 @@ pub struct UiState {
     /// Update check is off for this run via --no-update-check or env opt-out,
     /// so the settings toggle shows off and can't be flipped.
     pub update_check_locked: bool,
+    /// Present only for live traces, including runs started with --no-dns.
+    live_dns: Option<LiveDns>,
 }
 
 impl UiState {
@@ -223,6 +226,7 @@ fn render_fingerprint(
         show_target_input,
         target_input,
         update_check_locked: _, // fixed for the whole run; settings.update_check is hashed
+        live_dns: _,            // presence is fixed; toggles update status and session revisions
     } = ui_state;
     let SettingsState {
         selected_section,
@@ -354,6 +358,7 @@ fn handle_help_key(ui_state: &mut UiState, code: KeyCode, area: Rect, theme: &Th
     let page = HelpView::visible_rows(area).max(1);
     let max_scroll = HelpView::new(theme)
         .with_replay(ui_state.replay_state.is_some())
+        .with_live_dns(ui_state.live_dns.is_some())
         .with_update(ui_state.update_available.is_some())
         .max_scroll(area);
     let scroll = ui_state.help_scroll.min(max_scroll);
@@ -381,8 +386,16 @@ pub async fn run_tui(
     update_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
     replay_state: Option<ReplayState>,
     add_target_tx: Option<tokio::sync::mpsc::UnboundedSender<AddTargetRequest>>,
+    initial_dns_enabled: Option<bool>,
     update_check_locked: bool,
 ) -> Result<Prefs> {
+    let mut live_dns = initial_dns_enabled.map(|_| LiveDns::new());
+    if let Some(dns) = live_dns.as_mut()
+        && initial_dns_enabled == Some(true)
+    {
+        dns.start(&sessions, &cancel).await?;
+    }
+
     // Setup terminal
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
@@ -419,6 +432,7 @@ pub async fn run_tui(
         update_rx,
         replay_state,
         update_check_locked,
+        live_dns,
         ..Default::default()
     };
     let tick_rate = Duration::from_millis(16); // ~60fps for responsive per-probe updates
@@ -454,6 +468,10 @@ pub async fn run_tui(
         event_rx,
     )
     .await?;
+
+    if let Some(dns) = ui_state.live_dns.as_mut() {
+        dns.stop().await?;
+    }
 
     // Return final preferences for persistence
     let final_api_key = if ui_state.settings.api_key.is_empty() {
@@ -1184,6 +1202,24 @@ where
                     ui_state.show_help = true;
                     ui_state.help_scroll = 0;
                 }
+                KeyCode::Char('d') if key.modifiers.is_empty() => {
+                    let message = if let Some(dns) = ui_state.live_dns.as_mut() {
+                        if dns.enabled() {
+                            match dns.disable(&sessions).await {
+                                Ok(()) => "Reverse DNS off".into(),
+                                Err(error) => format!("Reverse DNS stopped: {error}"),
+                            }
+                        } else {
+                            match dns.start(&sessions, &cancel).await {
+                                Ok(()) => "Reverse DNS on".into(),
+                                Err(error) => format!("Could not start reverse DNS: {error}"),
+                            }
+                        }
+                    } else {
+                        READ_ONLY_STATUS.into()
+                    };
+                    ui_state.set_status(message);
+                }
                 // Target switching
                 KeyCode::Tab | KeyCode::Char('n') if num_targets > 1 => {
                     let new_idx = (ui_state.selected_target + 1) % num_targets;
@@ -1657,7 +1693,7 @@ fn draw_empty_state(
     if ui_state.show_help {
         f.render_widget(
             HelpView::new(theme)
-                .with_replay(false)
+                .with_live_dns(ui_state.live_dns.is_some())
                 .with_update(ui_state.update_available.is_some())
                 .with_scroll(ui_state.help_scroll),
             area,
@@ -1848,6 +1884,7 @@ fn draw_ui(
         f.render_widget(
             HelpView::new(theme)
                 .with_replay(ui_state.replay_state.is_some())
+                .with_live_dns(ui_state.live_dns.is_some())
                 .with_update(ui_state.update_available.is_some())
                 .with_scroll(ui_state.help_scroll),
             area,
@@ -1913,6 +1950,55 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
+    #[tokio::test]
+    async fn d_toggles_reverse_dns_without_stopping_a_live_trace() {
+        use ratatui::backend::TestBackend;
+
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut session = Session::new(Target::new("example.net".into(), ip), Config::default());
+        let hop = session.hop_mut(1).unwrap();
+        hop.record_response(ip, Duration::from_millis(1));
+        hop.responders.get_mut(&ip).unwrap().hostname = Some("router.example.test".into());
+        let sessions = make_single_session_map(ip, session);
+        let cancel = CancellationToken::new();
+        let mut dns = LiveDns::new();
+        dns.start(&sessions, &cancel).await.unwrap();
+        let mut ui_state = UiState {
+            live_dns: Some(dns),
+            ..UiState::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(key(KeyCode::Char('d'), KeyModifiers::NONE))
+            .unwrap();
+        // Close the test input after the key, rather than sending q, so we can
+        // verify the toggle did not cancel the live trace.
+        drop(tx);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        run_app(
+            &mut terminal,
+            sessions.clone(),
+            vec![ip],
+            &mut ui_state,
+            cancel.clone(),
+            Duration::from_millis(16),
+            None,
+            None,
+            rx,
+        )
+        .await
+        .unwrap();
+
+        assert!(!cancel.is_cancelled());
+        assert!(!ui_state.live_dns.as_ref().unwrap().enabled());
+        assert_eq!(ui_state.status_message.unwrap().0, "Reverse DNS off");
+        let state = sessions.read().get(&ip).unwrap().clone();
+        assert!(
+            state.read().hop(1).unwrap().responders[&ip]
+                .hostname
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -366,10 +366,14 @@ Queries Team Cymru DNS for Autonomous System information. Displays AS number and
 
 ```bash
 ttl 8.8.8.8           # rDNS enabled
-ttl 8.8.8.8 --no-dns  # Disable for faster startup
+ttl 8.8.8.8 --no-dns  # Start with reverse DNS disabled
 ```
 
-Parallel reverse DNS lookups for hop IP addresses.
+Parallel reverse DNS lookups for hop IP addresses. In the live TUI, press `d` to
+turn them off or back on for all targets without interrupting probes. Off shows
+numeric hop addresses and stops reverse DNS lookups; turning them back on reuses
+cached names. This setting lasts for the current run only. Target hostname
+resolution, ASN lookups and replay are unaffected.
 
 ### GeoIP Location
 
@@ -492,6 +496,7 @@ Press `?` in the TUI for the same list.
 | `Ctrl+C` | Quit from anywhere, including dialogs and text inputs |
 | `p` / `Space` | Pause/resume probing (in replay: pause/resume playback) |
 | `r` | Reset statistics for the current target |
+| `d` | Toggle reverse DNS for all hop addresses (live only) |
 | `t` | Cycle color theme |
 | `w` | Cycle display mode (auto/compact/wide) |
 | `s` | Open settings |

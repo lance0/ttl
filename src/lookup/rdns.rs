@@ -109,6 +109,74 @@ impl DnsLookup {
     }
 }
 
+/// Controls the reverse-DNS worker for one live TUI run. The resolver and its
+/// cache are reused across toggles, but no worker runs while disabled.
+pub(crate) struct LiveDns {
+    lookup: Option<Arc<DnsLookup>>,
+    worker: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
+}
+
+impl LiveDns {
+    pub(crate) fn new() -> Self {
+        Self {
+            lookup: None,
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub(crate) async fn start(
+        &mut self,
+        sessions: &SessionMap,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if self.enabled() {
+            return Ok(());
+        }
+        if self.lookup.is_none() {
+            self.lookup = Some(Arc::new(DnsLookup::new().await?));
+        }
+        let dns = Arc::clone(self.lookup.as_ref().expect("resolver initialized"));
+        let worker_cancel = cancel.child_token();
+        let worker = tokio::spawn(run_dns_worker(dns, sessions.clone(), worker_cancel.clone()));
+        self.worker = Some((worker_cancel, worker));
+        Ok(())
+    }
+
+    pub(crate) async fn stop(&mut self) -> Result<()> {
+        if let Some((cancel, worker)) = self.worker.take() {
+            cancel.cancel();
+            worker.await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn disable(&mut self, sessions: &SessionMap) -> Result<()> {
+        // Join before clearing names so a batch that was already completing
+        // cannot repopulate them after the toggle.
+        let stopped = self.stop().await;
+        for state in sessions.read().values() {
+            for hop in &mut state.write().hops {
+                for stats in hop.responders.values_mut() {
+                    stats.hostname = None;
+                }
+            }
+        }
+        stopped
+    }
+}
+
+impl Drop for LiveDns {
+    fn drop(&mut self) {
+        if let Some((cancel, _)) = &self.worker {
+            cancel.cancel();
+        }
+    }
+}
+
 /// Maximum concurrent DNS lookups
 const MAX_CONCURRENT_LOOKUPS: usize = 10;
 
@@ -119,6 +187,7 @@ pub async fn run_dns_worker(dns: Arc<DnsLookup>, sessions: SessionMap, cancel: C
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 break;
             }
@@ -166,6 +235,103 @@ pub async fn run_dns_worker(dns: Arc<DnsLookup>, sessions: SessionMap, cancel: C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_dns_leaves_numeric_hops_while_off_and_restores_cached_names() {
+        use crate::state::SessionLock;
+
+        let sessions = super::super::tests::unenriched_sessions();
+        let second = sessions.read().values().next().unwrap().read().clone();
+        sessions.write().insert(
+            "203.0.113.2".parse().unwrap(),
+            Arc::new(SessionLock::new(second)),
+        );
+        let lookup = Arc::new(DnsLookup::new().await.unwrap());
+        for n in 1..=20 {
+            lookup.cache.write().insert(
+                format!("10.0.0.{n}").parse().unwrap(),
+                CacheEntry {
+                    hostname: Some("router.example.test".into()),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+
+        let cancel = CancellationToken::new();
+        let mut live = LiveDns {
+            lookup: Some(lookup.clone()),
+            worker: None,
+        };
+        let all_named = || {
+            sessions.read().values().all(|state| {
+                state.read().hops.iter().take(20).all(|hop| {
+                    hop.primary_stats().unwrap().hostname.as_deref() == Some("router.example.test")
+                })
+            })
+        };
+        let wait_for_names = || async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !all_named() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+
+        live.start(&sessions, &cancel).await.unwrap();
+        wait_for_names().await;
+        live.disable(&sessions).await.unwrap();
+        assert!(!live.enabled());
+        assert!(
+            !cancel.is_cancelled(),
+            "disabling DNS must not stop probing"
+        );
+        for state in sessions.read().values() {
+            for hop in state.read().hops.iter().take(20) {
+                assert!(hop.primary_stats().unwrap().hostname.is_none());
+                assert_eq!(hop.sent, 1);
+            }
+        }
+
+        live.start(&sessions, &cancel).await.unwrap();
+        assert!(Arc::ptr_eq(live.lookup.as_ref().unwrap(), &lookup));
+        wait_for_names().await;
+        live.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_dns_joins_worker_before_clearing_names() {
+        let sessions = super::super::tests::unenriched_sessions();
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let worker_sessions = sessions.clone();
+        let worker = tokio::spawn(async move {
+            worker_cancel.cancelled().await;
+            // Simulate a result that was already completing at cancellation.
+            let state = worker_sessions.read().values().next().unwrap().clone();
+            let mut session = state.write();
+            let hop = session.hop_mut(1).unwrap();
+            hop.responders.values_mut().next().unwrap().hostname = Some("late.example.test".into());
+        });
+        let mut live = LiveDns {
+            lookup: None,
+            worker: Some((cancel, worker)),
+        };
+
+        live.disable(&sessions).await.unwrap();
+        let state = sessions.read().values().next().unwrap().clone();
+        assert!(
+            state
+                .read()
+                .hop(1)
+                .unwrap()
+                .primary_stats()
+                .unwrap()
+                .hostname
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn negative_results_do_not_starve_later_hops() {
