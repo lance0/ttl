@@ -10,7 +10,6 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{LineGauge, Paragraph};
-use scopeguard::defer;
 use std::io::stdout;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -401,10 +400,10 @@ pub async fn run_tui(
     stdout().execute(EnterAlternateScreen)?;
 
     // Ensure terminal is restored on any exit (success, error, or panic)
-    defer! {
+    let restore_terminal = scopeguard::guard((), |()| {
         let _ = disable_raw_mode();
         let _ = stdout().execute(LeaveAlternateScreen);
-    }
+    });
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -469,29 +468,37 @@ pub async fn run_tui(
     )
     .await?;
 
-    if let Some(dns) = ui_state.live_dns.as_mut() {
-        dns.stop().await?;
+    drop(terminal);
+    drop(restore_terminal);
+    Ok(finish_tui(&mut ui_state, saved_no_update_check).await)
+}
+
+async fn finish_tui(ui_state: &mut UiState, saved_no_update_check: Option<bool>) -> Prefs {
+    if let Some(dns) = ui_state.live_dns.as_mut()
+        && let Err(error) = dns.stop().await
+    {
+        eprintln!("Warning: reverse DNS worker stopped with an error: {error:#}");
     }
 
-    // Return final preferences for persistence
+    // Return final preferences for persistence even if enrichment failed.
     let final_api_key = if ui_state.settings.api_key.is_empty() {
         None
     } else {
         Some(ui_state.settings.api_key.clone())
     };
 
-    Ok(Prefs {
-        theme: Some(theme_names[ui_state.theme_index].to_string()),
+    Prefs {
+        theme: Some(Theme::list()[ui_state.theme_index].to_string()),
         display_mode: Some(ui_state.display_mode),
         peeringdb_api_key: final_api_key,
         // Toggle holds "enabled"; persist the negated "disabled" form. A
         // flag/env lock is per-run, so leave the saved choice alone.
-        no_update_check: if update_check_locked {
+        no_update_check: if ui_state.update_check_locked {
             saved_no_update_check
         } else {
             Some(!ui_state.settings.update_check)
         },
-    })
+    }
 }
 
 /// Flip the settings update-check toggle unless --no-update-check / env
@@ -1950,6 +1957,30 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
+    #[tokio::test]
+    async fn dns_worker_failure_at_exit_does_not_discard_preferences() {
+        let sessions = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        let cancel = CancellationToken::new();
+        let mut dns = LiveDns::new();
+        dns.start(&sessions, &cancel).await.unwrap();
+        dns.abort_worker();
+
+        let mut ui_state = UiState {
+            theme_index: 1,
+            display_mode: DisplayMode::Wide,
+            live_dns: Some(dns),
+            ..UiState::default()
+        };
+        ui_state.settings.update_check = false;
+        ui_state.settings.api_key = "example-key".to_owned();
+
+        let prefs = finish_tui(&mut ui_state, None).await;
+        assert_eq!(prefs.theme.as_deref(), Some(Theme::list()[1]));
+        assert_eq!(prefs.display_mode, Some(DisplayMode::Wide));
+        assert_eq!(prefs.peeringdb_api_key.as_deref(), Some("example-key"));
+        assert_eq!(prefs.no_update_check, Some(true));
     }
 
     #[tokio::test]

@@ -57,6 +57,25 @@ impl DnsLookup {
         })
     }
 
+    /// Restore fresh names in one pass before starting the bounded resolver worker.
+    fn restore_cached_names(&self, sessions: &SessionMap) {
+        for state in sessions.read().values() {
+            let mut session = state.write();
+            let cache = self.cache.read();
+            for hop in &mut session.hops {
+                for (ip, stats) in &mut hop.responders {
+                    if stats.hostname.is_none()
+                        && let Some(entry) = cache.get(ip)
+                        && entry.cached_at.elapsed() < self.cache_ttl
+                        && let Some(hostname) = &entry.hostname
+                    {
+                        stats.hostname = Some(hostname.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Lookup reverse DNS for an IP, using cache
     pub async fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
         // Check cache first
@@ -136,10 +155,14 @@ impl LiveDns {
         if self.enabled() {
             return Ok(());
         }
-        if self.lookup.is_none() {
-            self.lookup = Some(Arc::new(DnsLookup::new().await?));
-        }
-        let dns = Arc::clone(self.lookup.as_ref().expect("resolver initialized"));
+        let dns = if let Some(dns) = &self.lookup {
+            dns.restore_cached_names(sessions);
+            Arc::clone(dns)
+        } else {
+            let dns = Arc::new(DnsLookup::new().await?);
+            self.lookup = Some(Arc::clone(&dns));
+            dns
+        };
         let worker_cancel = cancel.child_token();
         let worker = tokio::spawn(run_dns_worker(dns, sessions.clone(), worker_cancel.clone()));
         self.worker = Some((worker_cancel, worker));
@@ -152,6 +175,11 @@ impl LiveDns {
             worker.await?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn abort_worker(&self) {
+        self.worker.as_ref().unwrap().1.abort();
     }
 
     pub(crate) async fn disable(&mut self, sessions: &SessionMap) -> Result<()> {
@@ -269,18 +297,8 @@ mod tests {
                 })
             })
         };
-        let wait_for_names = || async {
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while !all_named() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-        };
-
         live.start(&sessions, &cancel).await.unwrap();
-        wait_for_names().await;
+        assert!(all_named());
         live.disable(&sessions).await.unwrap();
         assert!(!live.enabled());
         assert!(
@@ -296,8 +314,51 @@ mod tests {
 
         live.start(&sessions, &cancel).await.unwrap();
         assert!(Arc::ptr_eq(live.lookup.as_ref().unwrap(), &lookup));
-        wait_for_names().await;
+        assert!(
+            all_named(),
+            "all cached names should be restored before the worker gets a turn"
+        );
         live.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_dns_restore_skips_expired_and_negative_cache_entries() {
+        let sessions = super::super::tests::unenriched_sessions();
+        let lookup = DnsLookup::new().await.unwrap();
+        let now = Instant::now();
+        for (address, hostname, cached_at) in [
+            ("10.0.0.1", Some("fresh.example.test"), now),
+            (
+                "10.0.0.2",
+                Some("expired.example.test"),
+                now - lookup.cache_ttl,
+            ),
+            ("10.0.0.3", None, now),
+        ] {
+            lookup.cache.write().insert(
+                address.parse().unwrap(),
+                CacheEntry {
+                    hostname: hostname.map(str::to_owned),
+                    cached_at,
+                },
+            );
+        }
+        lookup.restore_cached_names(&sessions);
+
+        let state = sessions.read().values().next().unwrap().clone();
+        let session = state.read();
+        let name = |ttl| {
+            session
+                .hop(ttl)
+                .unwrap()
+                .primary_stats()
+                .unwrap()
+                .hostname
+                .as_deref()
+        };
+        assert_eq!(name(1), Some("fresh.example.test"));
+        assert_eq!(name(2), None);
+        assert_eq!(name(3), None);
     }
 
     #[tokio::test]
