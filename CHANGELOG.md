@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Press `d` in the live TUI to switch between reverse DNS and numeric hop addresses without stopping probes. `n` and `N` still switch targets.
+- Press `d` in the live TUI to switch between reverse DNS and numeric hop addresses without stopping probes; a `DNS off` title badge shows while it is off. `n` and `N` still switch targets.
 
 ## [0.26.0] - 2026-11-14
 

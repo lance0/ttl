@@ -107,6 +107,7 @@ name. Press `?` in the TUI for the same legend; `ttl --help` lists it too.
 | Title flag | Meaning |
 |------------|---------|
 | `PAUSED` | Probing is paused (`p` or Space) |
+| `DNS off` | Reverse DNS is off in a live trace (`--no-dns` or `d`); hops show bare IPs |
 | `RL?` | Rate limiting is suspected at some hop on the path |
 | `ASYM` | The return path of some hop appears to differ from the forward path |
 | `NAT` | A device rewrote probe source ports ([NAT Detection](#nat-detection)); multi-flow results may be inaccurate |

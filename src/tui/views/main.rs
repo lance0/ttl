@@ -229,6 +229,8 @@ pub struct MainView<'a> {
     num_targets: usize,
     /// Display mode for column widths (auto/compact/wide)
     display_mode: DisplayMode,
+    /// Live run with reverse DNS turned off
+    dns_off: bool,
 }
 
 impl<'a> MainView<'a> {
@@ -246,6 +248,7 @@ impl<'a> MainView<'a> {
             target_index: None,
             num_targets: 1,
             display_mode: DisplayMode::Auto,
+            dns_off: false,
         }
     }
 
@@ -261,6 +264,12 @@ impl<'a> MainView<'a> {
     /// Set display mode for column widths
     pub fn with_display_mode(mut self, display_mode: DisplayMode) -> Self {
         self.display_mode = display_mode;
+        self
+    }
+
+    /// Show the `DNS off` flag (live runs with reverse DNS disabled)
+    pub fn with_dns_off(mut self, dns_off: bool) -> Self {
+        self.dns_off = dns_off;
         self
     }
 
@@ -295,6 +304,9 @@ impl<'a> MainView<'a> {
                     .fg(theme.warning)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             ));
+        }
+        if self.dns_off {
+            flags.push(badge("DNS off".into(), theme.warning));
         }
         let any = |f: fn(&crate::state::Hop) -> bool| session.hops.iter().any(f);
         if any(|h| h.rate_limit.as_ref().is_some_and(|r| r.suspected)) {

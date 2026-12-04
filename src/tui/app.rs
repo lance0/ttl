@@ -163,6 +163,7 @@ struct RenderFingerprint {
     session_generation: Option<u64>,
     selected: Option<usize>,
     paused: bool,
+    dns_off: bool,
     show_help: bool,
     help_scroll: u16,
     show_hop_detail: bool,
@@ -225,7 +226,7 @@ fn render_fingerprint(
         show_target_input,
         target_input,
         update_check_locked: _, // fixed for the whole run; settings.update_check is hashed
-        live_dns: _,            // presence is fixed; toggles update status and session revisions
+        live_dns,
     } = ui_state;
     let SettingsState {
         selected_section,
@@ -266,6 +267,7 @@ fn render_fingerprint(
         session_generation,
         selected: *selected,
         paused: *paused,
+        dns_off: live_dns.as_ref().is_some_and(|dns| !dns.enabled()),
         show_help: *show_help,
         help_scroll: *help_scroll,
         show_hop_detail: *show_hop_detail,
@@ -1819,7 +1821,8 @@ fn draw_ui(
     // Main view (with target indicator and display mode)
     let main_view = MainView::new(session, ui_state.selected, ui_state.paused, theme)
         .with_target_info(ui_state.selected_target + 1, num_targets)
-        .with_display_mode(ui_state.display_mode);
+        .with_display_mode(ui_state.display_mode)
+        .with_dns_off(ui_state.live_dns.as_ref().is_some_and(|dns| !dns.enabled()));
     f.render_widget(main_view, main_chunk);
 
     // Replay progress bar
@@ -2102,6 +2105,44 @@ mod tests {
                 .hostname
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn dns_off_badge_shows_only_while_live_reverse_dns_is_disabled() {
+        use ratatui::backend::TestBackend;
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let session = Session::new(Target::new("example.net".into(), ip), Config::default());
+        let title = |ui_state: &UiState| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+            terminal
+                .draw(|f| draw_ui(f, &session, ui_state, &Theme::default(), 1, None, false))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..100).map(|x| buf[(x, 0)].symbol()).collect::<String>()
+        };
+        let fingerprint = |ui_state: &UiState| render_fingerprint(ui_state, 1, None, None);
+
+        // Replay has no live DNS state: never show the badge.
+        let mut ui_state = UiState::default();
+        assert!(!title(&ui_state).contains("DNS off"));
+
+        ui_state.live_dns = Some(LiveDns::new());
+        let off = title(&ui_state);
+        assert!(off.contains("DNS off"), "{off}");
+        let off_fingerprint = fingerprint(&ui_state);
+
+        let sessions = make_single_session_map(
+            ip,
+            Session::new(Target::new("example.net".into(), ip), Config::default()),
+        );
+        let cancel = CancellationToken::new();
+        let dns = ui_state.live_dns.as_mut().unwrap();
+        let _ = dns.start(&sessions, &cancel).unwrap();
+        let on = title(&ui_state);
+        assert!(!on.contains("DNS off"), "{on}");
+        // Re-enabling may not touch any session, so the toggle alone must redraw.
+        assert_ne!(fingerprint(&ui_state), off_fingerprint);
+        ui_state.live_dns.as_mut().unwrap().stop().await.unwrap();
     }
 
     #[tokio::test]

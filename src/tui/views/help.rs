@@ -122,6 +122,7 @@ impl<'a> HelpView<'a> {
             row("RL", marker, "Loss likely ICMP rate limiting"),
             row("· ×", marker, "Recent: reply, timeout (old → new)"),
             Line::styled("  Title flags", dim),
+            row("DNS off", flag, "Reverse DNS is off (d toggles it)"),
             row("RL?", flag, "Rate limiting suspected on the path"),
             row("ASYM", flag, "Asymmetric routing"),
             row("NAT", flag, "NAT rewriting probe ports"),
