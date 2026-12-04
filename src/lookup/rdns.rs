@@ -28,26 +28,37 @@ pub struct DnsLookup {
 
 impl DnsLookup {
     pub async fn new() -> Result<Self> {
+        let (lookup, notice) = Self::new_with_notice()?;
+        if let Some(notice) = notice {
+            eprintln!("Warning: {notice}");
+        }
+        Ok(lookup)
+    }
+
+    fn new_with_notice() -> Result<(Self, Option<&'static str>)> {
         // Try system DNS config first, fall back to Google DNS if unavailable.
-        // Any failure in the system path (config detection or resolver build)
-        // triggers the fallback so a transient setup error doesn't kill startup.
-        let resolver = match Resolver::builder_tokio().and_then(|b| b.build()) {
-            Ok(r) => r,
-            Err(_) => {
-                eprintln!("Warning: System DNS config unavailable, using Google DNS (8.8.8.8)");
+        // Report the fallback to the caller so the live TUI can show it without
+        // writing over the terminal.
+        let (resolver, notice) = match Resolver::builder_tokio().and_then(|b| b.build()) {
+            Ok(r) => (r, None),
+            Err(_) => (
                 Resolver::builder_with_config(
                     ResolverConfig::udp_and_tcp(&GOOGLE),
                     TokioRuntimeProvider::default(),
                 )
-                .build()?
-            }
+                .build()?,
+                Some("System DNS unavailable; using Google DNS (8.8.8.8)"),
+            ),
         };
 
-        Ok(Self {
-            resolver,
-            cache: RwLock::new(HashMap::new()),
-            cache_ttl: Duration::from_secs(3600), // 1 hour
-        })
+        Ok((
+            Self {
+                resolver,
+                cache: RwLock::new(HashMap::new()),
+                cache_ttl: Duration::from_secs(3600), // 1 hour
+            },
+            notice,
+        ))
     }
 
     /// A fresh cached miss must not consume a worker batch slot.
@@ -55,6 +66,25 @@ impl DnsLookup {
         !self.cache.read().get(&ip).is_some_and(|entry| {
             entry.hostname.is_none() && entry.cached_at.elapsed() < self.cache_ttl
         })
+    }
+
+    /// Restore fresh names in one pass before starting the bounded resolver worker.
+    fn restore_cached_names(&self, sessions: &SessionMap) {
+        for state in sessions.read().values() {
+            let mut session = state.write();
+            let cache = self.cache.read();
+            for hop in &mut session.hops {
+                for (ip, stats) in &mut hop.responders {
+                    if stats.hostname.is_none()
+                        && let Some(entry) = cache.get(ip)
+                        && entry.cached_at.elapsed() < self.cache_ttl
+                        && let Some(hostname) = &entry.hostname
+                    {
+                        stats.hostname = Some(hostname.clone());
+                    }
+                }
+            }
+        }
     }
 
     /// Lookup reverse DNS for an IP, using cache
@@ -109,6 +139,85 @@ impl DnsLookup {
     }
 }
 
+/// Controls the reverse-DNS worker for one live TUI run. The resolver and its
+/// cache are reused across toggles, but no worker runs while disabled.
+pub(crate) struct LiveDns {
+    lookup: Option<Arc<DnsLookup>>,
+    worker: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
+}
+
+impl LiveDns {
+    pub(crate) fn new() -> Self {
+        Self {
+            lookup: None,
+            worker: None,
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// The optional notice describes the resolver fallback on first startup.
+    pub(crate) fn start(
+        &mut self,
+        sessions: &SessionMap,
+        cancel: &CancellationToken,
+    ) -> Result<Option<&'static str>> {
+        if self.enabled() {
+            return Ok(None);
+        }
+        let (dns, notice) = if let Some(dns) = &self.lookup {
+            dns.restore_cached_names(sessions);
+            (Arc::clone(dns), None)
+        } else {
+            let (dns, notice) = DnsLookup::new_with_notice()?;
+            let dns = Arc::new(dns);
+            self.lookup = Some(Arc::clone(&dns));
+            (dns, notice)
+        };
+        let worker_cancel = cancel.child_token();
+        let worker = tokio::spawn(run_dns_worker(dns, sessions.clone(), worker_cancel.clone()));
+        self.worker = Some((worker_cancel, worker));
+        Ok(notice)
+    }
+
+    pub(crate) async fn stop(&mut self) -> Result<()> {
+        if let Some((cancel, worker)) = self.worker.take() {
+            cancel.cancel();
+            worker.await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn abort_worker(&self) {
+        self.worker.as_ref().unwrap().1.abort();
+    }
+
+    pub(crate) async fn disable(&mut self, sessions: &SessionMap) -> Result<()> {
+        // Join before clearing names so a batch that was already completing
+        // cannot repopulate them after the toggle.
+        let stopped = self.stop().await;
+        for state in sessions.read().values() {
+            for hop in &mut state.write().hops {
+                for stats in hop.responders.values_mut() {
+                    stats.hostname = None;
+                }
+            }
+        }
+        stopped
+    }
+}
+
+impl Drop for LiveDns {
+    fn drop(&mut self) {
+        if let Some((cancel, _)) = &self.worker {
+            cancel.cancel();
+        }
+    }
+}
+
 /// Maximum concurrent DNS lookups
 const MAX_CONCURRENT_LOOKUPS: usize = 10;
 
@@ -119,6 +228,7 @@ pub async fn run_dns_worker(dns: Arc<DnsLookup>, sessions: SessionMap, cancel: C
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 break;
             }
@@ -166,6 +276,136 @@ pub async fn run_dns_worker(dns: Arc<DnsLookup>, sessions: SessionMap, cancel: C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_dns_leaves_numeric_hops_while_off_and_restores_cached_names() {
+        use crate::state::SessionLock;
+
+        let sessions = super::super::tests::unenriched_sessions();
+        let second = sessions.read().values().next().unwrap().read().clone();
+        sessions.write().insert(
+            "203.0.113.2".parse().unwrap(),
+            Arc::new(SessionLock::new(second)),
+        );
+        let lookup = Arc::new(DnsLookup::new().await.unwrap());
+        for n in 1..=20 {
+            lookup.cache.write().insert(
+                format!("10.0.0.{n}").parse().unwrap(),
+                CacheEntry {
+                    hostname: Some("router.example.test".into()),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+
+        let cancel = CancellationToken::new();
+        let mut live = LiveDns {
+            lookup: Some(lookup.clone()),
+            worker: None,
+        };
+        let all_named = || {
+            sessions.read().values().all(|state| {
+                state.read().hops.iter().take(20).all(|hop| {
+                    hop.primary_stats().unwrap().hostname.as_deref() == Some("router.example.test")
+                })
+            })
+        };
+        let _ = live.start(&sessions, &cancel).unwrap();
+        assert!(all_named());
+        live.disable(&sessions).await.unwrap();
+        assert!(!live.enabled());
+        assert!(
+            !cancel.is_cancelled(),
+            "disabling DNS must not stop probing"
+        );
+        for state in sessions.read().values() {
+            for hop in state.read().hops.iter().take(20) {
+                assert!(hop.primary_stats().unwrap().hostname.is_none());
+                assert_eq!(hop.sent, 1);
+            }
+        }
+
+        let _ = live.start(&sessions, &cancel).unwrap();
+        assert!(Arc::ptr_eq(live.lookup.as_ref().unwrap(), &lookup));
+        assert!(
+            all_named(),
+            "all cached names should be restored before the worker gets a turn"
+        );
+        live.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_dns_restore_skips_expired_and_negative_cache_entries() {
+        let sessions = super::super::tests::unenriched_sessions();
+        let lookup = DnsLookup::new().await.unwrap();
+        let now = Instant::now();
+        for (address, hostname, cached_at) in [
+            ("10.0.0.1", Some("fresh.example.test"), now),
+            (
+                "10.0.0.2",
+                Some("expired.example.test"),
+                now - lookup.cache_ttl,
+            ),
+            ("10.0.0.3", None, now),
+        ] {
+            lookup.cache.write().insert(
+                address.parse().unwrap(),
+                CacheEntry {
+                    hostname: hostname.map(str::to_owned),
+                    cached_at,
+                },
+            );
+        }
+        lookup.restore_cached_names(&sessions);
+
+        let state = sessions.read().values().next().unwrap().clone();
+        let session = state.read();
+        let name = |ttl| {
+            session
+                .hop(ttl)
+                .unwrap()
+                .primary_stats()
+                .unwrap()
+                .hostname
+                .as_deref()
+        };
+        assert_eq!(name(1), Some("fresh.example.test"));
+        assert_eq!(name(2), None);
+        assert_eq!(name(3), None);
+    }
+
+    #[tokio::test]
+    async fn live_dns_joins_worker_before_clearing_names() {
+        let sessions = super::super::tests::unenriched_sessions();
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let worker_sessions = sessions.clone();
+        let worker = tokio::spawn(async move {
+            worker_cancel.cancelled().await;
+            // Simulate a result that was already completing at cancellation.
+            let state = worker_sessions.read().values().next().unwrap().clone();
+            let mut session = state.write();
+            let hop = session.hop_mut(1).unwrap();
+            hop.responders.values_mut().next().unwrap().hostname = Some("late.example.test".into());
+        });
+        let mut live = LiveDns {
+            lookup: None,
+            worker: Some((cancel, worker)),
+        };
+
+        live.disable(&sessions).await.unwrap();
+        let state = sessions.read().values().next().unwrap().clone();
+        assert!(
+            state
+                .read()
+                .hop(1)
+                .unwrap()
+                .primary_stats()
+                .unwrap()
+                .hostname
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn negative_results_do_not_starve_later_hops() {

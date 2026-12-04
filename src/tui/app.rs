@@ -10,7 +10,6 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{LineGauge, Paragraph};
-use scopeguard::defer;
 use std::io::stdout;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -19,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::export::export_json_file;
 use crate::lookup::ix::IxLookup;
+use crate::lookup::rdns::LiveDns;
 use crate::prefs::{DisplayMode, Prefs};
 #[cfg(test)]
 use crate::state::ProbeOutcome;
@@ -134,6 +134,8 @@ pub struct UiState {
     /// Update check is off for this run via --no-update-check or env opt-out,
     /// so the settings toggle shows off and can't be flipped.
     pub update_check_locked: bool,
+    /// Present only for live traces, including runs started with --no-dns.
+    live_dns: Option<LiveDns>,
 }
 
 impl UiState {
@@ -161,6 +163,7 @@ struct RenderFingerprint {
     session_generation: Option<u64>,
     selected: Option<usize>,
     paused: bool,
+    dns_off: bool,
     show_help: bool,
     help_scroll: u16,
     show_hop_detail: bool,
@@ -223,6 +226,7 @@ fn render_fingerprint(
         show_target_input,
         target_input,
         update_check_locked: _, // fixed for the whole run; settings.update_check is hashed
+        live_dns,
     } = ui_state;
     let SettingsState {
         selected_section,
@@ -263,6 +267,7 @@ fn render_fingerprint(
         session_generation,
         selected: *selected,
         paused: *paused,
+        dns_off: live_dns.as_ref().is_some_and(|dns| !dns.enabled()),
         show_help: *show_help,
         help_scroll: *help_scroll,
         show_hop_detail: *show_hop_detail,
@@ -354,6 +359,7 @@ fn handle_help_key(ui_state: &mut UiState, code: KeyCode, area: Rect, theme: &Th
     let page = HelpView::visible_rows(area).max(1);
     let max_scroll = HelpView::new(theme)
         .with_replay(ui_state.replay_state.is_some())
+        .with_live_dns(ui_state.live_dns.is_some())
         .with_update(ui_state.update_available.is_some())
         .max_scroll(area);
     let scroll = ui_state.help_scroll.min(max_scroll);
@@ -369,6 +375,23 @@ fn handle_help_key(ui_state: &mut UiState, code: KeyCode, area: Rect, theme: &Th
     };
 }
 
+fn initialize_live_dns(
+    initial_dns_enabled: Option<bool>,
+    sessions: &SessionMap,
+    cancel: &CancellationToken,
+) -> Result<(Option<LiveDns>, Option<&'static str>)> {
+    let Some(enabled) = initial_dns_enabled else {
+        return Ok((None, None));
+    };
+    let mut dns = LiveDns::new();
+    let notice = if enabled {
+        dns.start(sessions, cancel)?
+    } else {
+        None
+    };
+    Ok((Some(dns), notice))
+}
+
 /// Run the TUI application. Returns the final preferences for persistence.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tui(
@@ -381,17 +404,20 @@ pub async fn run_tui(
     update_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
     replay_state: Option<ReplayState>,
     add_target_tx: Option<tokio::sync::mpsc::UnboundedSender<AddTargetRequest>>,
+    initial_dns_enabled: Option<bool>,
     update_check_locked: bool,
 ) -> Result<Prefs> {
+    let (live_dns, dns_notice) = initialize_live_dns(initial_dns_enabled, &sessions, &cancel)?;
+
     // Setup terminal
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
 
     // Ensure terminal is restored on any exit (success, error, or panic)
-    defer! {
+    let restore_terminal = scopeguard::guard((), |()| {
         let _ = disable_raw_mode();
         let _ = stdout().execute(LeaveAlternateScreen);
-    }
+    });
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -419,6 +445,7 @@ pub async fn run_tui(
         update_rx,
         replay_state,
         update_check_locked,
+        live_dns,
         ..Default::default()
     };
     let tick_rate = Duration::from_millis(16); // ~60fps for responsive per-probe updates
@@ -441,6 +468,10 @@ pub async fn run_tui(
         }
     }
 
+    if let Some(notice) = dns_notice {
+        ui_state.set_status(notice);
+    }
+
     let event_rx = spawn_event_reader(tick_rate, cancel.clone());
     run_app(
         &mut terminal,
@@ -455,25 +486,37 @@ pub async fn run_tui(
     )
     .await?;
 
-    // Return final preferences for persistence
+    drop(terminal);
+    drop(restore_terminal);
+    Ok(finish_tui(&mut ui_state, saved_no_update_check).await)
+}
+
+async fn finish_tui(ui_state: &mut UiState, saved_no_update_check: Option<bool>) -> Prefs {
+    if let Some(dns) = ui_state.live_dns.as_mut()
+        && let Err(error) = dns.stop().await
+    {
+        eprintln!("Warning: reverse DNS worker stopped with an error: {error:#}");
+    }
+
+    // Return final preferences for persistence even if enrichment failed.
     let final_api_key = if ui_state.settings.api_key.is_empty() {
         None
     } else {
         Some(ui_state.settings.api_key.clone())
     };
 
-    Ok(Prefs {
-        theme: Some(theme_names[ui_state.theme_index].to_string()),
+    Prefs {
+        theme: Some(Theme::list()[ui_state.theme_index].to_string()),
         display_mode: Some(ui_state.display_mode),
         peeringdb_api_key: final_api_key,
         // Toggle holds "enabled"; persist the negated "disabled" form. A
         // flag/env lock is per-run, so leave the saved choice alone.
-        no_update_check: if update_check_locked {
+        no_update_check: if ui_state.update_check_locked {
             saved_no_update_check
         } else {
             Some(!ui_state.settings.update_check)
         },
-    })
+    }
 }
 
 /// Flip the settings update-check toggle unless --no-update-check / env
@@ -1184,6 +1227,25 @@ where
                     ui_state.show_help = true;
                     ui_state.help_scroll = 0;
                 }
+                KeyCode::Char('d') if key.modifiers.is_empty() => {
+                    let message = if let Some(dns) = ui_state.live_dns.as_mut() {
+                        if dns.enabled() {
+                            match dns.disable(&sessions).await {
+                                Ok(()) => "Reverse DNS off".into(),
+                                Err(error) => format!("Reverse DNS stopped: {error}"),
+                            }
+                        } else {
+                            match dns.start(&sessions, &cancel) {
+                                Ok(Some(notice)) => format!("Reverse DNS on. {notice}"),
+                                Ok(None) => "Reverse DNS on".into(),
+                                Err(error) => format!("Could not start reverse DNS: {error}"),
+                            }
+                        }
+                    } else {
+                        READ_ONLY_STATUS.into()
+                    };
+                    ui_state.set_status(message);
+                }
                 // Target switching
                 KeyCode::Tab | KeyCode::Char('n') if num_targets > 1 => {
                     let new_idx = (ui_state.selected_target + 1) % num_targets;
@@ -1657,7 +1719,7 @@ fn draw_empty_state(
     if ui_state.show_help {
         f.render_widget(
             HelpView::new(theme)
-                .with_replay(false)
+                .with_live_dns(ui_state.live_dns.is_some())
                 .with_update(ui_state.update_available.is_some())
                 .with_scroll(ui_state.help_scroll),
             area,
@@ -1759,7 +1821,8 @@ fn draw_ui(
     // Main view (with target indicator and display mode)
     let main_view = MainView::new(session, ui_state.selected, ui_state.paused, theme)
         .with_target_info(ui_state.selected_target + 1, num_targets)
-        .with_display_mode(ui_state.display_mode);
+        .with_display_mode(ui_state.display_mode)
+        .with_dns_off(ui_state.live_dns.as_ref().is_some_and(|dns| !dns.enabled()));
     f.render_widget(main_view, main_chunk);
 
     // Replay progress bar
@@ -1848,6 +1911,7 @@ fn draw_ui(
         f.render_widget(
             HelpView::new(theme)
                 .with_replay(ui_state.replay_state.is_some())
+                .with_live_dns(ui_state.live_dns.is_some())
                 .with_update(ui_state.update_available.is_some())
                 .with_scroll(ui_state.help_scroll),
             area,
@@ -1913,6 +1977,172 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
+    #[tokio::test]
+    async fn dns_worker_failure_at_exit_does_not_discard_preferences() {
+        let sessions = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        let cancel = CancellationToken::new();
+        let mut dns = LiveDns::new();
+        let _ = dns.start(&sessions, &cancel).unwrap();
+        dns.abort_worker();
+
+        let mut ui_state = UiState {
+            theme_index: 1,
+            display_mode: DisplayMode::Wide,
+            live_dns: Some(dns),
+            ..UiState::default()
+        };
+        ui_state.settings.update_check = false;
+        ui_state.settings.api_key = "example-key".to_owned();
+
+        let prefs = finish_tui(&mut ui_state, None).await;
+        assert_eq!(prefs.theme.as_deref(), Some(Theme::list()[1]));
+        assert_eq!(prefs.display_mode, Some(DisplayMode::Wide));
+        assert_eq!(prefs.peeringdb_api_key.as_deref(), Some("example-key"));
+        assert_eq!(prefs.no_update_check, Some(true));
+    }
+
+    #[tokio::test]
+    async fn d_enables_reverse_dns_after_starting_with_no_dns() {
+        use clap::Parser;
+        use ratatui::backend::TestBackend;
+
+        // No responders: test the actual key and lazy resolver setup without
+        // making real DNS queries or relying on the system resolver's results.
+        let args = crate::cli::Args::try_parse_from(["ttl", "--no-dns", "192.0.2.1"]).unwrap();
+        let config = Config::from(&args);
+        let dns_enabled = config.dns_enabled;
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let session = Session::new(Target::new("192.0.2.1".into(), ip), config);
+        let sessions = make_single_session_map(ip, session);
+        let cancel = CancellationToken::new();
+        let (live_dns, notice) =
+            initialize_live_dns(Some(dns_enabled), &sessions, &cancel).unwrap();
+        assert!(notice.is_none());
+        assert!(!live_dns.as_ref().unwrap().enabled());
+
+        let mut ui_state = UiState {
+            live_dns,
+            ..UiState::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(key(KeyCode::Char('d'), KeyModifiers::NONE))
+            .unwrap();
+        drop(tx);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        run_app(
+            &mut terminal,
+            sessions,
+            vec![ip],
+            &mut ui_state,
+            cancel.clone(),
+            Duration::from_millis(16),
+            None,
+            None,
+            rx,
+        )
+        .await
+        .unwrap();
+
+        assert!(!cancel.is_cancelled());
+        assert!(ui_state.live_dns.as_ref().unwrap().enabled());
+        assert!(
+            ui_state
+                .status_message
+                .as_ref()
+                .unwrap()
+                .0
+                .starts_with("Reverse DNS on")
+        );
+        ui_state.live_dns.as_mut().unwrap().stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn d_toggles_reverse_dns_without_stopping_a_live_trace() {
+        use ratatui::backend::TestBackend;
+
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut session = Session::new(Target::new("example.net".into(), ip), Config::default());
+        let hop = session.hop_mut(1).unwrap();
+        hop.record_response(ip, Duration::from_millis(1));
+        hop.responders.get_mut(&ip).unwrap().hostname = Some("router.example.test".into());
+        let sessions = make_single_session_map(ip, session);
+        let cancel = CancellationToken::new();
+        let mut dns = LiveDns::new();
+        let _ = dns.start(&sessions, &cancel).unwrap();
+        let mut ui_state = UiState {
+            live_dns: Some(dns),
+            ..UiState::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(key(KeyCode::Char('d'), KeyModifiers::NONE))
+            .unwrap();
+        // Close the test input after the key, rather than sending q, so we can
+        // verify the toggle did not cancel the live trace.
+        drop(tx);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        run_app(
+            &mut terminal,
+            sessions.clone(),
+            vec![ip],
+            &mut ui_state,
+            cancel.clone(),
+            Duration::from_millis(16),
+            None,
+            None,
+            rx,
+        )
+        .await
+        .unwrap();
+
+        assert!(!cancel.is_cancelled());
+        assert!(!ui_state.live_dns.as_ref().unwrap().enabled());
+        assert_eq!(ui_state.status_message.unwrap().0, "Reverse DNS off");
+        let state = sessions.read().get(&ip).unwrap().clone();
+        assert!(
+            state.read().hop(1).unwrap().responders[&ip]
+                .hostname
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_off_badge_shows_only_while_live_reverse_dns_is_disabled() {
+        use ratatui::backend::TestBackend;
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let session = Session::new(Target::new("example.net".into(), ip), Config::default());
+        let title = |ui_state: &UiState| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+            terminal
+                .draw(|f| draw_ui(f, &session, ui_state, &Theme::default(), 1, None, false))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..100).map(|x| buf[(x, 0)].symbol()).collect::<String>()
+        };
+        let fingerprint = |ui_state: &UiState| render_fingerprint(ui_state, 1, None, None);
+
+        // Replay has no live DNS state: never show the badge.
+        let mut ui_state = UiState::default();
+        assert!(!title(&ui_state).contains("DNS off"));
+
+        ui_state.live_dns = Some(LiveDns::new());
+        let off = title(&ui_state);
+        assert!(off.contains("DNS off"), "{off}");
+        let off_fingerprint = fingerprint(&ui_state);
+
+        let sessions = make_single_session_map(
+            ip,
+            Session::new(Target::new("example.net".into(), ip), Config::default()),
+        );
+        let cancel = CancellationToken::new();
+        let dns = ui_state.live_dns.as_mut().unwrap();
+        let _ = dns.start(&sessions, &cancel).unwrap();
+        let on = title(&ui_state);
+        assert!(!on.contains("DNS off"), "{on}");
+        // Re-enabling may not touch any session, so the toggle alone must redraw.
+        assert_ne!(fingerprint(&ui_state), off_fingerprint);
+        ui_state.live_dns.as_mut().unwrap().stop().await.unwrap();
     }
 
     #[tokio::test]
