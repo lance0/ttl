@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-03
+
 ### Added
 - Press `d` in the live TUI to switch between reverse DNS and numeric hop addresses without stopping probes; a `DNS off` title badge shows while it is off. `n` and `N` still switch targets.
+
+### Changed
+- Dependency updates: `maxminddb` 0.33, `cookie` 0.18.3, and `pin-project-lite` 0.2.19 (0.2.17 was yanked).
+
+### Security
+- Update `url` from 2.5.8 to 2.5.9 to fix RUSTSEC-2026-0592.
 
 ## [0.26.0] - 2026-11-14
 
