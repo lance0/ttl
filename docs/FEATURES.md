@@ -372,8 +372,10 @@ ttl 8.8.8.8 --no-dns  # Start with reverse DNS disabled
 Parallel reverse DNS lookups for hop IP addresses. In the live TUI, press `d` to
 turn them off or back on for all targets without interrupting probes. Off shows
 numeric hop addresses and stops reverse DNS lookups; turning them back on reuses
-cached names. This setting lasts for the current run only. Target hostname
-resolution, ASN lookups and replay are unaffected.
+cached names. With `--no-dns`, reverse DNS stays off unless you explicitly enable
+it with `d` in the live TUI; it stays off in noninteractive runs. This setting
+lasts for the current run only. Target hostname resolution, ASN lookups and replay
+are unaffected.
 
 ### GeoIP Location
 
@@ -879,7 +881,7 @@ session ([Interactive Target Selection](#interactive-target-selection)).
 **Enrichment**
 
 ```
-      --no-dns               Skip reverse DNS
+      --no-dns               Start with reverse DNS disabled (press d to enable in the live TUI)
       --no-asn               Skip ASN lookups
       --no-geo               Skip GeoIP
       --no-ix                Skip IX detection (PeeringDB)

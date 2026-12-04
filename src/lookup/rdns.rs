@@ -28,26 +28,37 @@ pub struct DnsLookup {
 
 impl DnsLookup {
     pub async fn new() -> Result<Self> {
+        let (lookup, notice) = Self::new_with_notice()?;
+        if let Some(notice) = notice {
+            eprintln!("Warning: {notice}");
+        }
+        Ok(lookup)
+    }
+
+    fn new_with_notice() -> Result<(Self, Option<&'static str>)> {
         // Try system DNS config first, fall back to Google DNS if unavailable.
-        // Any failure in the system path (config detection or resolver build)
-        // triggers the fallback so a transient setup error doesn't kill startup.
-        let resolver = match Resolver::builder_tokio().and_then(|b| b.build()) {
-            Ok(r) => r,
-            Err(_) => {
-                eprintln!("Warning: System DNS config unavailable, using Google DNS (8.8.8.8)");
+        // Report the fallback to the caller so the live TUI can show it without
+        // writing over the terminal.
+        let (resolver, notice) = match Resolver::builder_tokio().and_then(|b| b.build()) {
+            Ok(r) => (r, None),
+            Err(_) => (
                 Resolver::builder_with_config(
                     ResolverConfig::udp_and_tcp(&GOOGLE),
                     TokioRuntimeProvider::default(),
                 )
-                .build()?
-            }
+                .build()?,
+                Some("System DNS unavailable; using Google DNS (8.8.8.8)"),
+            ),
         };
 
-        Ok(Self {
-            resolver,
-            cache: RwLock::new(HashMap::new()),
-            cache_ttl: Duration::from_secs(3600), // 1 hour
-        })
+        Ok((
+            Self {
+                resolver,
+                cache: RwLock::new(HashMap::new()),
+                cache_ttl: Duration::from_secs(3600), // 1 hour
+            },
+            notice,
+        ))
     }
 
     /// A fresh cached miss must not consume a worker batch slot.
@@ -147,26 +158,28 @@ impl LiveDns {
         self.worker.is_some()
     }
 
-    pub(crate) async fn start(
+    /// The optional notice describes the resolver fallback on first startup.
+    pub(crate) fn start(
         &mut self,
         sessions: &SessionMap,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<Option<&'static str>> {
         if self.enabled() {
-            return Ok(());
+            return Ok(None);
         }
-        let dns = if let Some(dns) = &self.lookup {
+        let (dns, notice) = if let Some(dns) = &self.lookup {
             dns.restore_cached_names(sessions);
-            Arc::clone(dns)
+            (Arc::clone(dns), None)
         } else {
-            let dns = Arc::new(DnsLookup::new().await?);
+            let (dns, notice) = DnsLookup::new_with_notice()?;
+            let dns = Arc::new(dns);
             self.lookup = Some(Arc::clone(&dns));
-            dns
+            (dns, notice)
         };
         let worker_cancel = cancel.child_token();
         let worker = tokio::spawn(run_dns_worker(dns, sessions.clone(), worker_cancel.clone()));
         self.worker = Some((worker_cancel, worker));
-        Ok(())
+        Ok(notice)
     }
 
     pub(crate) async fn stop(&mut self) -> Result<()> {
@@ -297,7 +310,7 @@ mod tests {
                 })
             })
         };
-        live.start(&sessions, &cancel).await.unwrap();
+        let _ = live.start(&sessions, &cancel).unwrap();
         assert!(all_named());
         live.disable(&sessions).await.unwrap();
         assert!(!live.enabled());
@@ -312,7 +325,7 @@ mod tests {
             }
         }
 
-        live.start(&sessions, &cancel).await.unwrap();
+        let _ = live.start(&sessions, &cancel).unwrap();
         assert!(Arc::ptr_eq(live.lookup.as_ref().unwrap(), &lookup));
         assert!(
             all_named(),

@@ -373,6 +373,23 @@ fn handle_help_key(ui_state: &mut UiState, code: KeyCode, area: Rect, theme: &Th
     };
 }
 
+fn initialize_live_dns(
+    initial_dns_enabled: Option<bool>,
+    sessions: &SessionMap,
+    cancel: &CancellationToken,
+) -> Result<(Option<LiveDns>, Option<&'static str>)> {
+    let Some(enabled) = initial_dns_enabled else {
+        return Ok((None, None));
+    };
+    let mut dns = LiveDns::new();
+    let notice = if enabled {
+        dns.start(sessions, cancel)?
+    } else {
+        None
+    };
+    Ok((Some(dns), notice))
+}
+
 /// Run the TUI application. Returns the final preferences for persistence.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tui(
@@ -388,12 +405,7 @@ pub async fn run_tui(
     initial_dns_enabled: Option<bool>,
     update_check_locked: bool,
 ) -> Result<Prefs> {
-    let mut live_dns = initial_dns_enabled.map(|_| LiveDns::new());
-    if let Some(dns) = live_dns.as_mut()
-        && initial_dns_enabled == Some(true)
-    {
-        dns.start(&sessions, &cancel).await?;
-    }
+    let (live_dns, dns_notice) = initialize_live_dns(initial_dns_enabled, &sessions, &cancel)?;
 
     // Setup terminal
     enable_raw_mode()?;
@@ -452,6 +464,10 @@ pub async fn run_tui(
                 skip_msg
             ));
         }
+    }
+
+    if let Some(notice) = dns_notice {
+        ui_state.set_status(notice);
     }
 
     let event_rx = spawn_event_reader(tick_rate, cancel.clone());
@@ -1217,8 +1233,9 @@ where
                                 Err(error) => format!("Reverse DNS stopped: {error}"),
                             }
                         } else {
-                            match dns.start(&sessions, &cancel).await {
-                                Ok(()) => "Reverse DNS on".into(),
+                            match dns.start(&sessions, &cancel) {
+                                Ok(Some(notice)) => format!("Reverse DNS on. {notice}"),
+                                Ok(None) => "Reverse DNS on".into(),
                                 Err(error) => format!("Could not start reverse DNS: {error}"),
                             }
                         }
@@ -1964,7 +1981,7 @@ mod tests {
         let sessions = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let cancel = CancellationToken::new();
         let mut dns = LiveDns::new();
-        dns.start(&sessions, &cancel).await.unwrap();
+        let _ = dns.start(&sessions, &cancel).unwrap();
         dns.abort_worker();
 
         let mut ui_state = UiState {
@@ -1984,6 +2001,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d_enables_reverse_dns_after_starting_with_no_dns() {
+        use clap::Parser;
+        use ratatui::backend::TestBackend;
+
+        // No responders: test the actual key and lazy resolver setup without
+        // making real DNS queries or relying on the system resolver's results.
+        let args = crate::cli::Args::try_parse_from(["ttl", "--no-dns", "192.0.2.1"]).unwrap();
+        let config = Config::from(&args);
+        let dns_enabled = config.dns_enabled;
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let session = Session::new(Target::new("192.0.2.1".into(), ip), config);
+        let sessions = make_single_session_map(ip, session);
+        let cancel = CancellationToken::new();
+        let (live_dns, notice) =
+            initialize_live_dns(Some(dns_enabled), &sessions, &cancel).unwrap();
+        assert!(notice.is_none());
+        assert!(!live_dns.as_ref().unwrap().enabled());
+
+        let mut ui_state = UiState {
+            live_dns,
+            ..UiState::default()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(key(KeyCode::Char('d'), KeyModifiers::NONE))
+            .unwrap();
+        drop(tx);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        run_app(
+            &mut terminal,
+            sessions,
+            vec![ip],
+            &mut ui_state,
+            cancel.clone(),
+            Duration::from_millis(16),
+            None,
+            None,
+            rx,
+        )
+        .await
+        .unwrap();
+
+        assert!(!cancel.is_cancelled());
+        assert!(ui_state.live_dns.as_ref().unwrap().enabled());
+        assert!(
+            ui_state
+                .status_message
+                .as_ref()
+                .unwrap()
+                .0
+                .starts_with("Reverse DNS on")
+        );
+        ui_state.live_dns.as_mut().unwrap().stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn d_toggles_reverse_dns_without_stopping_a_live_trace() {
         use ratatui::backend::TestBackend;
 
@@ -1995,7 +2067,7 @@ mod tests {
         let sessions = make_single_session_map(ip, session);
         let cancel = CancellationToken::new();
         let mut dns = LiveDns::new();
-        dns.start(&sessions, &cancel).await.unwrap();
+        let _ = dns.start(&sessions, &cancel).unwrap();
         let mut ui_state = UiState {
             live_dns: Some(dns),
             ..UiState::default()

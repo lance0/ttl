@@ -107,7 +107,7 @@ pub struct Args {
     #[arg(long = "resolve-all")]
     pub resolve_all: bool,
 
-    /// Skip reverse DNS lookups
+    /// Start with reverse DNS disabled (press d to enable in the live TUI)
     #[arg(long = "no-dns")]
     pub no_dns: bool,
 

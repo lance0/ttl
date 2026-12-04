@@ -31,6 +31,7 @@ impl<'a> HelpView<'a> {
         self.is_replay = is_replay;
         self
     }
+
     pub fn with_live_dns(mut self, live_dns: bool) -> Self {
         self.live_dns = live_dns;
         self
