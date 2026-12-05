@@ -50,12 +50,14 @@ jobs:
       # test crafts IPv4 ICMP/UDP/TCP packets and sends them via a raw IP_HDRINCL socket,
       # which only succeeds if this OS's ip_len/ip_off byte order is correct (BSD kernels
       # reject a wrong order with EINVAL at send time). Requires root.
-      - name: Validate IP_HDRINCL send path on real kernel (root)
+      - name: Validate IP_HDRINCL sends and config ownership (root)
         run: |
           BIN=$(cargo test --lib --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.executable != null and (.target.kind[]? == "lib")) | .executable')
           echo "lib test binary: $BIN"
           sudo "$BIN" runtime_hdrincl --ignored --nocapture
+          sudo "$BIN" private_save_by_root --ignored
+          "$BIN" --ignored --exact prefs::tests::non_root_save_replaces_a_foreign_owner_or_group
 
       # Packagers build without the update check (docs/INSTALL.md,
       # docs/FEATURES.md), which is its own feature/cfg surface: keep it compiling.
@@ -117,12 +119,14 @@ jobs:
 
       # Validates the macOS host-order ip_len/ip_off branch on a real Darwin kernel
       # (also covers NetBSD, which shares the host-order branch). Requires root.
-      - name: Validate IP_HDRINCL send path on real kernel (root)
+      - name: Validate IP_HDRINCL sends and config ownership (root)
         run: |
           BIN=$(cargo test --lib --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.executable != null and (.target.kind[]? == "lib")) | .executable')
           echo "lib test binary: $BIN"
           sudo "$BIN" runtime_hdrincl --ignored --nocapture
+          sudo "$BIN" private_save_by_root --ignored
+          "$BIN" --ignored --exact prefs::tests::non_root_save_replaces_a_foreign_owner_or_group
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -166,4 +170,5 @@ jobs:
             # Validate the IP_HDRINCL send path on a real FreeBSD kernel (network-order
             # ip_len/ip_off since FreeBSD >= 11). The VM runs as root, so no sudo needed.
             cargo test --lib runtime_hdrincl -- --ignored --nocapture
+            cargo test --lib private_save_by_root -- --ignored
             cargo clippy --all-targets -- -D warnings

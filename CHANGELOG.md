@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Exiting the TUI without changing preferences leaves the config untouched. Unix saves keep the config private. Root saves preserve dotfile ownership and inherit directory ownership on first save. Ordinary users can replace a legacy root-owned file in a writable directory (issue #193).
+
 ## [0.27.0] - 2026-12-03
 
 ### Added

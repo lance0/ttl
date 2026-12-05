@@ -285,7 +285,7 @@ impl Theme {
     /// Resolve a theme by name, its canonical name or a documented alias.
     /// `None` when no theme matches, so callers can distinguish "unknown"
     /// from "the default theme".
-    fn resolve(name: &str) -> Option<Self> {
+    pub(super) fn resolve(name: &str) -> Option<Self> {
         Some(match name.to_lowercase().as_str() {
             "default" => Self::default_theme(),
             "kawaii" => Self::kawaii(),

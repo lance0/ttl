@@ -7,8 +7,10 @@ use std::path::Path;
 /// Write and sync a temporary file beside the destination, then replace the
 /// destination atomically. Failed writes leave the original file intact; the
 /// temporary file is removed on error or unwind. `private` keeps tempfile's
-/// 0600 mode on Unix (preference API keys); otherwise the file gets the usual
-/// 0666 & umask. An existing symlink is followed so dotfile links survive.
+/// 0600 mode on Unix (preference API keys). Root saves retain the existing
+/// owner's UID/GID, or use the parent directory's for a new private file.
+/// Non-private files get the usual 0666 & umask.
+/// An existing symlink is followed so dotfile links survive.
 pub(crate) fn atomic_write(
     path: &Path,
     private: bool,
@@ -39,7 +41,19 @@ fn write_atomic(
 ) -> Result<()> {
     let resolved;
     let path = if follow_symlinks {
-        resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        resolved = match std::fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if path.is_symlink() {
+                    anyhow::bail!(
+                        "Dangling symlink at {}: its target does not exist",
+                        path.display()
+                    );
+                }
+                path.to_owned()
+            }
+            Err(err) => return Err(err).with_context(|| format!("Resolving {}", path.display())),
+        };
         resolved.as_path()
     } else {
         if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -54,6 +68,24 @@ fn write_atomic(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    let private_owner = if private {
+        use std::os::unix::fs::MetadataExt;
+
+        let owner = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => anyhow::bail!("Not a regular preference file: {}", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::metadata(parent)
+                .with_context(|| format!("Reading owner of {}", parent.display()))?,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Reading metadata for {}", path.display()));
+            }
+        };
+        Some((owner.uid(), owner.gid()))
+    } else {
+        None
+    };
     let mut builder = tempfile::Builder::new();
     builder.prefix(".ttl-");
     #[cfg(unix)]
@@ -70,6 +102,23 @@ fn write_atomic(
         let mut buffered = BufWriter::new(temporary.as_file_mut());
         write(&mut buffered)?;
         buffered.flush()?;
+    }
+    #[cfg(unix)]
+    if let Some((uid, gid)) = private_owner {
+        use std::os::unix::fs::{MetadataExt, fchown};
+
+        // Apply ownership to the still-private temporary inode, never to the
+        // destination path. A failed ownership change leaves the original intact.
+        let file = temporary.as_file();
+        let meta = file
+            .metadata()
+            .with_context(|| format!("Reading temporary file metadata for {}", path.display()))?;
+        let uid = (meta.uid() != uid).then_some(uid);
+        let gid = (meta.gid() != gid).then_some(gid);
+        if meta.uid() == 0 && (uid.is_some() || gid.is_some()) {
+            fchown(file, uid, gid)
+                .with_context(|| format!("Failed to preserve ownership of {}", path.display()))?;
+        }
     }
     temporary.as_file().sync_all()?;
     temporary
@@ -161,6 +210,45 @@ mod tests {
             export.metadata().unwrap().permissions().mode(),
             plain.metadata().unwrap().permissions().mode()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_preference_symlink_reports_its_missing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        let target = Path::new("missing.toml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let err = atomic_write(&link, true, |w| Ok(w.write_all(b"updated")?)).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("Dangling symlink") && message.contains("target does not exist"),
+            "{message}"
+        );
+        assert!(message.contains(link.to_str().unwrap()));
+        assert_eq!(link.read_link().unwrap(), target);
+        assert!(!dir.path().join(target).try_exists().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires root with permission to assign another UID/GID"]
+    fn private_save_by_root_preserves_symlink_target_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-config.toml");
+        let link = dir.path().join("config.toml");
+        std::fs::write(&target, b"original").unwrap();
+        chown(&target, Some(65534), Some(65534)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        atomic_write(&link, true, |w| Ok(w.write_all(b"updated")?)).unwrap();
+        let meta = target.metadata().unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (65534, 65534));
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated");
     }
 
     #[cfg(unix)]

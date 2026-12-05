@@ -604,8 +604,9 @@ ttl keeps preferences in `config.toml` under the platform config directory:
 | Linux and BSD | `~/.config/ttl/config.toml` (or `$XDG_CONFIG_HOME/ttl/config.toml`) |
 | macOS | `~/Library/Application Support/ttl/config.toml` |
 
-The TUI writes the file when it exits; you can also edit it by hand. Every key
-is optional:
+The TUI saves the file on exit only if preferences changed. On Unix, saves
+use mode `0600`. Root saves preserve an existing file’s owner and group,
+including for symlink targets, and inherit directory ownership on first save. You can also edit the file by hand. Every key is optional.
 
 | Key | Values | Set from |
 |-----|--------|----------|

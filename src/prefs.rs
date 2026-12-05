@@ -41,7 +41,7 @@ impl DisplayMode {
 }
 
 /// User preferences
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
     /// Selected theme name
     pub theme: Option<String>,
@@ -93,17 +93,20 @@ impl Prefs {
         }
     }
 
-    /// Save preferences atomically with restrictive permissions (0600 on Unix).
-    pub fn save(&self) -> anyhow::Result<()> {
+    /// Save changed preferences atomically (0600 on Unix).
+    pub fn save_if_changed(&self, previous: &Self) -> anyhow::Result<()> {
         if let Some(path) = Self::path() {
-            self.save_to_path(&path)?;
+            self.save_changes_to(previous, &path)?;
         }
         Ok(())
     }
 
-    fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+    fn save_changes_to(&self, previous: &Self, path: &Path) -> anyhow::Result<()> {
+        if self == previous {
+            return Ok(());
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
+            create_config_dir(parent)
                 .with_context(|| format!("Failed to create {}", parent.display()))?;
         }
         let data = toml::to_string_pretty(self)?;
@@ -115,9 +118,153 @@ impl Prefs {
     }
 }
 
+#[cfg(not(unix))]
+use fs::create_dir_all as create_config_dir;
+
+/// On a privileged first save, create missing directories as the owner of
+/// the enclosing directory. Chowning a path after mkdir would follow races
+/// with other processes that can rename entries there.
+#[cfg(unix)]
+fn create_config_dir(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    use std::process::Command;
+
+    // SAFETY: these calls only read the process credentials.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if uid != 0 {
+        return Ok(fs::create_dir_all(path)?);
+    }
+
+    let path = std::path::absolute(path)?;
+    for ancestor in path.ancestors() {
+        let owner = match fs::metadata(ancestor) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if ancestor == path || (owner.uid(), owner.gid()) == (uid, gid) {
+            break;
+        }
+        let output = Command::new("/bin/mkdir")
+            .arg("-p")
+            .arg(&path)
+            .gid(owner.gid())
+            .uid(owner.uid())
+            .env_clear()
+            .output()
+            .context("Running /bin/mkdir as the config directory owner")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "mkdir failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return Ok(());
+    }
+    Ok(fs::create_dir_all(path)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_preferences_preserve_the_config_file() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# My dotfile\ntheme = 'nord'\n";
+        fs::write(&path, original).unwrap();
+        let saved: Prefs = toml::from_str(original).unwrap();
+        #[cfg(unix)]
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        saved.clone().save_changes_to(&saved, &path).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn unchanged_defaults_skip_first_run_config_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("ttl");
+        Prefs::default()
+            .save_changes_to(&Prefs::default(), &config_dir.join("config.toml"))
+            .unwrap();
+        assert!(!config_dir.try_exists().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires root to create a user-owned config tree"]
+    fn private_save_by_root_inherits_the_enclosing_directory_owner() {
+        use std::os::unix::fs::{MetadataExt, chown};
+
+        // The child creating the missing directories must be able to traverse
+        // the test's parent, including on macOS with a per-user TMPDIR.
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let owner = (65534, 65534);
+        chown(home.path(), Some(owner.0), Some(owner.1)).unwrap();
+        let prefs = Prefs {
+            theme: Some("nord".into()),
+            ..Prefs::default()
+        };
+        for name in ["config.toml", ".config/ttl/config.toml"] {
+            let path = home.path().join(name);
+            prefs.save_changes_to(&Prefs::default(), &path).unwrap();
+            for entry in path.ancestors().take_while(|p| *p != home.path()) {
+                let meta = fs::metadata(entry).unwrap();
+                assert_eq!((meta.uid(), meta.gid()), owner, "{}", entry.display());
+            }
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+            assert_eq!(
+                toml::from_str::<Prefs>(&fs::read_to_string(path).unwrap()).unwrap(),
+                prefs
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run as an ordinary user with passwordless sudo for fixture ownership"]
+    fn non_root_save_replaces_a_foreign_owner_or_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let prefs = Prefs {
+            theme: Some("nord".into()),
+            ..Prefs::default()
+        };
+        fs::write(&path, "").unwrap();
+        let original = fs::metadata(&path).unwrap();
+        assert_ne!(original.uid(), 0, "the save must run unprivileged");
+        for (uid, gid) in [(0, 0), (original.uid(), 65534)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                Command::new("sudo")
+                    .args(["-n", "chown"])
+                    .arg(format!("{uid}:{gid}"))
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            prefs.save_changes_to(&Prefs::default(), &path).unwrap();
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (original.uid(), original.gid()));
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(
+                toml::from_str::<Prefs>(&fs::read_to_string(&path).unwrap()).unwrap(),
+                prefs
+            );
+        }
+    }
 
     #[test]
     fn save_error_names_the_path_and_the_cause() {
@@ -125,7 +272,11 @@ mod tests {
         let blocker = dir.path().join("not-a-directory");
         fs::write(&blocker, "").unwrap();
         let path = blocker.join("ttl/config.toml");
-        let error = Prefs::default().save_to_path(&path).unwrap_err();
+        let prefs = Prefs {
+            theme: Some("nord".into()),
+            ..Prefs::default()
+        };
+        let error = prefs.save_changes_to(&Prefs::default(), &path).unwrap_err();
         // `{:#}` is how main prints it: the path and the OS reason, not just one.
         let message = format!("{error:#}");
         assert!(message.contains("not-a-directory"), "{message}");
@@ -148,7 +299,7 @@ mod tests {
             peeringdb_api_key: Some("test-key".into()),
             ..Prefs::default()
         };
-        prefs.save_to_path(&path).unwrap();
+        prefs.save_changes_to(&Prefs::default(), &path).unwrap();
         let loaded: Prefs = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(loaded.peeringdb_api_key, prefs.peeringdb_api_key);
         assert_eq!(loaded.theme, prefs.theme);
