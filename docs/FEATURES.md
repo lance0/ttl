@@ -605,8 +605,8 @@ ttl keeps preferences in `config.toml` under the platform config directory:
 | macOS | `~/Library/Application Support/ttl/config.toml` |
 
 The TUI saves the file on exit only if preferences changed. On Unix, saves
-use mode `0600` and preserve the owner and group of an existing file, including
-a symlink target. You can also edit the file by hand. Every key is optional.
+use mode `0600`. Root saves preserve an existing file’s owner and group,
+including for symlink targets, and inherit directory ownership on first save. You can also edit the file by hand. Every key is optional.
 
 | Key | Values | Set from |
 |-----|--------|----------|

@@ -248,10 +248,12 @@ mv ~/Library/Preferences/ttl ~/Library/Application\ Support/ttl
 ```
 
 The config can contain a PeeringDB API key, so ttl saves it with mode `0600`.
-Saving changes preserves the existing file's Unix owner and group, including
-when `sudo` is used and the config is a dotfiles symlink. If an older ttl already
-left the file owned by root, inspect the actual config file (or symlink target)
-and restore its intended ownership rather than making it world-readable.
+A save under root preserves the existing file's owner and group, including
+when the config is a symlink into a dotfiles repository. On a first save,
+the file and any missing config directories inherit the nearest existing
+directory's owner and group. A normal user's save in a writable directory
+creates a replacement owned by that user. If an older root-owned file is
+unreadable, restore its ownership before editing to retain its settings.
 
 More limitations and platform caveats are listed in
 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md).
