@@ -95,15 +95,16 @@ impl Prefs {
 
     /// Save changed preferences atomically (0600 on Unix).
     pub fn save_if_changed(&self, previous: &Self) -> anyhow::Result<()> {
-        if self != previous
-            && let Some(path) = Self::path()
-        {
-            self.save_to_path(&path)?;
+        if let Some(path) = Self::path() {
+            self.save_changes_to(previous, &path)?;
         }
         Ok(())
     }
 
-    fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+    fn save_changes_to(&self, previous: &Self, path: &Path) -> anyhow::Result<()> {
+        if self == previous {
+            return Ok(());
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -122,12 +123,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unchanged_preferences_preserve_the_config_file() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# My dotfile\ntheme = 'nord'\n";
+        fs::write(&path, original).unwrap();
+        let saved: Prefs = toml::from_str(original).unwrap();
+        #[cfg(unix)]
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        saved.clone().save_changes_to(&saved, &path).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn unchanged_defaults_skip_first_run_config_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("ttl");
+        Prefs::default()
+            .save_changes_to(&Prefs::default(), &config_dir.join("config.toml"))
+            .unwrap();
+        assert!(!config_dir.try_exists().unwrap());
+    }
+
+    #[test]
     fn save_error_names_the_path_and_the_cause() {
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("not-a-directory");
         fs::write(&blocker, "").unwrap();
         let path = blocker.join("ttl/config.toml");
-        let error = Prefs::default().save_to_path(&path).unwrap_err();
+        let prefs = Prefs {
+            theme: Some("nord".into()),
+            ..Prefs::default()
+        };
+        let error = prefs.save_changes_to(&Prefs::default(), &path).unwrap_err();
         // `{:#}` is how main prints it: the path and the OS reason, not just one.
         let message = format!("{error:#}");
         assert!(message.contains("not-a-directory"), "{message}");
@@ -150,7 +185,7 @@ mod tests {
             peeringdb_api_key: Some("test-key".into()),
             ..Prefs::default()
         };
-        prefs.save_to_path(&path).unwrap();
+        prefs.save_changes_to(&Prefs::default(), &path).unwrap();
         let loaded: Prefs = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(loaded.peeringdb_api_key, prefs.peeringdb_api_key);
         assert_eq!(loaded.theme, prefs.theme);
