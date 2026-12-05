@@ -41,7 +41,7 @@ impl DisplayMode {
 }
 
 /// User preferences
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
     /// Selected theme name
     pub theme: Option<String>,
@@ -93,9 +93,11 @@ impl Prefs {
         }
     }
 
-    /// Save preferences atomically with restrictive permissions (0600 on Unix).
-    pub fn save(&self) -> anyhow::Result<()> {
-        if let Some(path) = Self::path() {
+    /// Save changed preferences atomically (0600 on Unix).
+    pub fn save_if_changed(&self, previous: &Self) -> anyhow::Result<()> {
+        if self != previous
+            && let Some(path) = Self::path()
+        {
             self.save_to_path(&path)?;
         }
         Ok(())

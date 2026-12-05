@@ -488,35 +488,37 @@ pub async fn run_tui(
 
     drop(terminal);
     drop(restore_terminal);
-    Ok(finish_tui(&mut ui_state, saved_no_update_check).await)
+    Ok(finish_tui(&mut ui_state, initial_prefs).await)
 }
 
-async fn finish_tui(ui_state: &mut UiState, saved_no_update_check: Option<bool>) -> Prefs {
+async fn finish_tui(ui_state: &mut UiState, mut prefs: Prefs) -> Prefs {
     if let Some(dns) = ui_state.live_dns.as_mut()
         && let Err(error) = dns.stop().await
     {
         eprintln!("Warning: reverse DNS worker stopped with an error: {error:#}");
     }
 
-    // Return final preferences for persistence even if enrichment failed.
-    let final_api_key = if ui_state.settings.api_key.is_empty() {
-        None
-    } else {
-        Some(ui_state.settings.api_key.clone())
-    };
-
-    Prefs {
-        theme: Some(Theme::list()[ui_state.theme_index].to_string()),
-        display_mode: Some(ui_state.display_mode),
-        peeringdb_api_key: final_api_key,
-        // Toggle holds "enabled"; persist the negated "disabled" form. A
-        // flag/env lock is per-run, so leave the saved choice alone.
-        no_update_check: if ui_state.update_check_locked {
-            saved_no_update_check
-        } else {
-            Some(!ui_state.settings.update_check)
-        },
+    // Keep the original values for unchanged settings, including omitted
+    // defaults. Opening and closing the TUI should not dirty the config.
+    let initial_theme = Theme::by_name(prefs.theme.as_deref().unwrap_or("default"));
+    let final_theme = Theme::list()[ui_state.theme_index];
+    if Theme::by_name(final_theme).name() != initial_theme.name() {
+        prefs.theme = Some(final_theme.to_owned());
     }
+    if prefs.display_mode.unwrap_or_default() != ui_state.display_mode {
+        prefs.display_mode = Some(ui_state.display_mode);
+    }
+    let final_api_key = &ui_state.settings.api_key;
+    if prefs.peeringdb_api_key.as_deref().unwrap_or_default() != final_api_key {
+        prefs.peeringdb_api_key = (!final_api_key.is_empty()).then(|| final_api_key.clone());
+    }
+    // The lock is per-run, so leave the saved choice alone while it is active.
+    let disabled = !ui_state.settings.update_check;
+    if !ui_state.update_check_locked && prefs.no_update_check.unwrap_or(false) != disabled {
+        prefs.no_update_check = Some(disabled);
+    }
+
+    prefs
 }
 
 /// Flip the settings update-check toggle unless --no-update-check / env
@@ -1980,6 +1982,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_tui_keeps_omitted_preferences() {
+        let mut ui_state = UiState::default();
+        ui_state.settings.update_check = true;
+        assert_eq!(
+            finish_tui(&mut ui_state, Prefs::default()).await,
+            Prefs::default()
+        );
+
+        // A per-run lock must not persist a disabled update-check preference.
+        ui_state.update_check_locked = true;
+        ui_state.settings.update_check = false;
+        assert_eq!(
+            finish_tui(&mut ui_state, Prefs::default()).await,
+            Prefs::default()
+        );
+    }
+
+    #[tokio::test]
     async fn dns_worker_failure_at_exit_does_not_discard_preferences() {
         let sessions = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let cancel = CancellationToken::new();
@@ -1996,7 +2016,7 @@ mod tests {
         ui_state.settings.update_check = false;
         ui_state.settings.api_key = "example-key".to_owned();
 
-        let prefs = finish_tui(&mut ui_state, None).await;
+        let prefs = finish_tui(&mut ui_state, Prefs::default()).await;
         assert_eq!(prefs.theme.as_deref(), Some(Theme::list()[1]));
         assert_eq!(prefs.display_mode, Some(DisplayMode::Wide));
         assert_eq!(prefs.peeringdb_api_key.as_deref(), Some("example-key"));

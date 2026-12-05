@@ -247,5 +247,11 @@ Since v0.12.1 the macOS config directory is `~/Library/Application Support/ttl/`
 mv ~/Library/Preferences/ttl ~/Library/Application\ Support/ttl
 ```
 
+The config can contain a PeeringDB API key, so ttl saves it with mode `0600`.
+Saving changes preserves the existing file's Unix owner and group, including
+when `sudo` is used and the config is a dotfiles symlink. If an older ttl already
+left the file owned by root, inspect the actual config file (or symlink target)
+and restore its intended ownership rather than making it world-readable.
+
 More limitations and platform caveats are listed in
 [KNOWN_ISSUES.md](../KNOWN_ISSUES.md).

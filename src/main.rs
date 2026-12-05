@@ -544,7 +544,8 @@ async fn run_replay_mode(args: &Args, replay_path: &str) -> Result<()> {
         let targets = vec![target_ip];
 
         // Load saved preferences
-        let mut prefs = Prefs::load();
+        let saved_prefs = Prefs::load();
+        let mut prefs = saved_prefs.clone();
 
         // Apply CLI overrides
         if let Some(theme) = &args.theme {
@@ -574,7 +575,7 @@ async fn run_replay_mode(args: &Args, replay_path: &str) -> Result<()> {
 
         // Saving preferences must not abort a run, but a silent failure would
         // lose the theme, display mode, API key and update-check changes.
-        if let Err(error) = final_prefs.save() {
+        if let Err(error) = final_prefs.save_if_changed(&saved_prefs) {
             eprintln!("Warning: could not save preferences: {error:#}");
         }
     }
@@ -926,7 +927,8 @@ async fn run_interactive_mode(
     };
 
     // Load saved preferences (before IX setup so we can use API key)
-    let mut prefs = Prefs::load();
+    let saved_prefs = Prefs::load();
+    let mut prefs = saved_prefs.clone();
 
     // Apply CLI overrides
     if let Some(theme) = &args.theme {
@@ -1006,7 +1008,7 @@ async fn run_interactive_mode(
 
     // Saving preferences must not abort a run, but a silent failure would lose
     // the theme, display mode, API key and update-check changes.
-    if let Err(error) = final_prefs.save() {
+    if let Err(error) = final_prefs.save_if_changed(&saved_prefs) {
         eprintln!("Warning: could not save preferences: {error:#}");
     }
 
