@@ -50,12 +50,13 @@ jobs:
       # test crafts IPv4 ICMP/UDP/TCP packets and sends them via a raw IP_HDRINCL socket,
       # which only succeeds if this OS's ip_len/ip_off byte order is correct (BSD kernels
       # reject a wrong order with EINVAL at send time). Requires root.
-      - name: Validate IP_HDRINCL send path on real kernel (root)
+      - name: Validate IP_HDRINCL sends and config ownership (root)
         run: |
           BIN=$(cargo test --lib --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.executable != null and (.target.kind[]? == "lib")) | .executable')
           echo "lib test binary: $BIN"
           sudo "$BIN" runtime_hdrincl --ignored --nocapture
+          sudo "$BIN" --ignored --exact persistence::tests::private_save_by_root_preserves_symlink_target_owner
 
       # Packagers build without the update check (docs/INSTALL.md,
       # docs/FEATURES.md), which is its own feature/cfg surface: keep it compiling.
@@ -117,12 +118,13 @@ jobs:
 
       # Validates the macOS host-order ip_len/ip_off branch on a real Darwin kernel
       # (also covers NetBSD, which shares the host-order branch). Requires root.
-      - name: Validate IP_HDRINCL send path on real kernel (root)
+      - name: Validate IP_HDRINCL sends and config ownership (root)
         run: |
           BIN=$(cargo test --lib --no-run --message-format=json 2>/dev/null \
             | jq -r 'select(.executable != null and (.target.kind[]? == "lib")) | .executable')
           echo "lib test binary: $BIN"
           sudo "$BIN" runtime_hdrincl --ignored --nocapture
+          sudo "$BIN" --ignored --exact persistence::tests::private_save_by_root_preserves_symlink_target_owner
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings

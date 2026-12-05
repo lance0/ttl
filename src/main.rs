@@ -33,7 +33,7 @@ use lookup::asn::{AsnLookup, run_asn_worker};
 use lookup::geo::{GeoLookup, run_geo_worker};
 use lookup::ix::{IxLookup, run_ix_worker};
 use lookup::rdns::{DnsLookup, run_dns_worker};
-use prefs::{DisplayMode, Prefs};
+use prefs::Prefs;
 use probe::{
     InterfaceInfo, check_permissions, create_send_socket_with_interface, detect_default_gateway,
     get_local_addr_with_interface, validate_interface,
@@ -545,15 +545,6 @@ async fn run_replay_mode(args: &Args, replay_path: &str) -> Result<()> {
 
         // Load saved preferences
         let saved_prefs = Prefs::load();
-        let mut prefs = saved_prefs.clone();
-
-        // Apply CLI overrides
-        if let Some(theme) = &args.theme {
-            prefs.theme = Some(theme.clone());
-        }
-        if args.wide {
-            prefs.display_mode = Some(DisplayMode::Wide);
-        }
 
         // Setup Ctrl+C handler
         install_ctrlc_handler(cancel.clone());
@@ -562,14 +553,14 @@ async fn run_replay_mode(args: &Args, replay_path: &str) -> Result<()> {
             sessions,
             targets,
             cancel,
-            prefs,
+            &saved_prefs,
+            args,
             None,
             None,
             None,
             replay_state,
             None, // add_target_tx (replay mode has no live probing)
             None, // live_dns (replay keeps recorded names)
-            update::check_disabled(update::env_opt_out(), args.no_update_check, None),
         )
         .await?;
 
@@ -928,18 +919,9 @@ async fn run_interactive_mode(
 
     // Load saved preferences (before IX setup so we can use API key)
     let saved_prefs = Prefs::load();
-    let mut prefs = saved_prefs.clone();
-
-    // Apply CLI overrides
-    if let Some(theme) = &args.theme {
-        prefs.theme = Some(theme.clone());
-    }
-    if args.wide {
-        prefs.display_mode = Some(DisplayMode::Wide);
-    }
 
     // Spawn IX worker (if enabled) - keep Arc for TUI access
-    let ix_lookup = build_ix_lookup(&config, &prefs);
+    let ix_lookup = build_ix_lookup(&config, &saved_prefs);
 
     let ix_handle = ix_lookup.as_ref().map(|ix| {
         tokio::spawn(run_ix_worker(
@@ -995,14 +977,14 @@ async fn run_interactive_mode(
         sessions.clone(),
         targets.clone(),
         cancel.clone(),
-        prefs,
+        &saved_prefs,
+        &args,
         resolve_info,
         ix_lookup.clone(),
         update_rx,
         None, // replay_state (live mode)
         Some(add_target_tx),
         Some(config.dns_enabled),
-        update::check_disabled(update::env_opt_out(), args.no_update_check, None),
     )
     .await?;
 
