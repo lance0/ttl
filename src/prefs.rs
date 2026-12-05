@@ -145,14 +145,16 @@ fn create_config_dir(path: &Path) -> anyhow::Result<()> {
         if ancestor == path || (owner.uid(), owner.gid()) == (uid, gid) {
             break;
         }
-        let output = Command::new("/bin/mkdir")
+        let output = Command::new("mkdir")
             .arg("-p")
             .arg(&path)
             .gid(owner.gid())
             .uid(owner.uid())
             .env_clear()
+            // Root-owned system paths only; NixOS keeps mkdir outside /bin.
+            .env("PATH", "/bin:/usr/bin:/run/current-system/sw/bin")
             .output()
-            .context("Running /bin/mkdir as the config directory owner")?;
+            .context("Running mkdir as the config directory owner")?;
         anyhow::ensure!(
             output.status.success(),
             "mkdir failed ({}): {}",

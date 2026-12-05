@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- On NixOS, a root first save can create missing config directories (`mkdir` is no longer looked up only in `/bin`).
+
 ## [0.27.1] - 2026-12-05
 
 ### Fixed
