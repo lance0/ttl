@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - On NixOS, a root first save can create missing config directories (`mkdir` is no longer looked up only in `/bin`).
+- Linux x86_64 release binaries run again on CPUs without AVX2, such as older VMware guests; v0.27.0 and v0.27.1 crashed with an illegal instruction (issue #197).
 
 ### Security
 - Update `serde_json` from 1.0.154 to 1.0.157 to fix RUSTSEC-2026-0649 and RUSTSEC-2026-0650.

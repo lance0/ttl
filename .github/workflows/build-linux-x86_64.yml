@@ -20,9 +20,11 @@ env:
 jobs:
   build:
     name: Build x86_64-unknown-linux-musl
-    # Keep the release builder on the last known-good runner family for
-    # pre-AVX guests. ubuntu-latest switched from 24.04 to 26.04 when the
-    # packaged binary began faulting on AVX during startup (#197).
+    # Binaries built on ubuntu-latest (26.04) fault with SIGILL on CPUs
+    # without AVX2 once a trace starts (#197). The exact 26.04 toolchain
+    # trigger isn't identified. This pin is the workaround and the smoke test
+    # below is the guard: before moving off 24.04 (or when GitHub retires
+    # it), the smoke test must still pass.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -51,7 +53,7 @@ jobs:
       - name: Package binary
         run: tar -C target/x86_64-unknown-linux-musl/release -czf ttl-x86_64-unknown-linux-musl.tar.gz ttl
 
-      - name: Smoke test the packaged binary without AVX
+      - name: Smoke test the packaged binary on pre-AVX2 CPUs
         shell: bash
         run: |
           ulimit -c 0
@@ -61,6 +63,10 @@ jobs:
           qemu-x86_64 -cpu Nehalem "$binary" --version
           qemu-x86_64 -cpu Nehalem "$binary" --help > "$RUNNER_TEMP/ttl-help.txt"
           grep -F 'Usage:' "$RUNNER_TEMP/ttl-help.txt"
+          # A loopback trace needs a raw socket, so run it as root. Nehalem has
+          # no AVX; SandyBridge has AVX but no AVX2, like the #197 reporter.
+          sudo qemu-x86_64 -cpu Nehalem "$binary" -c 1 --report 127.0.0.1
+          sudo qemu-x86_64 -cpu SandyBridge "$binary" -c 1 --report 127.0.0.1
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
