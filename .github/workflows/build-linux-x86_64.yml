@@ -1,0 +1,69 @@
+name: Linux x86_64 release compatibility
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - '.github/workflows/build-linux-x86_64.yml'
+      - '.github/workflows/release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'src/**'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build x86_64-unknown-linux-musl
+    # Keep the release builder on the last known-good runner family for
+    # pre-AVX guests. ubuntu-latest switched from 24.04 to 26.04 when the
+    # packaged binary began faulting on AVX during startup (#197).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo registry and git
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install musl and QEMU
+        run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-user
+
+      - name: Build
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+
+      - name: Package binary
+        run: tar -C target/x86_64-unknown-linux-musl/release -czf ttl-x86_64-unknown-linux-musl.tar.gz ttl
+
+      - name: Smoke test the packaged binary without AVX
+        shell: bash
+        run: |
+          ulimit -c 0
+          mkdir -p "$RUNNER_TEMP/ttl-linux-x86_64"
+          tar -xzf ttl-x86_64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP/ttl-linux-x86_64"
+          binary="$RUNNER_TEMP/ttl-linux-x86_64/ttl"
+          qemu-x86_64 -cpu Nehalem "$binary" --version
+          qemu-x86_64 -cpu Nehalem "$binary" --help > "$RUNNER_TEMP/ttl-help.txt"
+          grep -F 'Usage:' "$RUNNER_TEMP/ttl-help.txt"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ttl-x86_64-unknown-linux-musl
+          path: ttl-x86_64-unknown-linux-musl.tar.gz
