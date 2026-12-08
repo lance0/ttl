@@ -1,0 +1,75 @@
+name: Linux x86_64 release compatibility
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - '.github/workflows/build-linux-x86_64.yml'
+      - '.github/workflows/release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'src/**'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build x86_64-unknown-linux-musl
+    # Binaries built on ubuntu-latest (26.04) fault with SIGILL on CPUs
+    # without AVX2 once a trace starts (#197). The exact 26.04 toolchain
+    # trigger isn't identified. This pin is the workaround and the smoke test
+    # below is the guard: before moving off 24.04 (or when GitHub retires
+    # it), the smoke test must still pass.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo registry and git
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install musl and QEMU
+        run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-user
+
+      - name: Build
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+
+      - name: Package binary
+        run: tar -C target/x86_64-unknown-linux-musl/release -czf ttl-x86_64-unknown-linux-musl.tar.gz ttl
+
+      - name: Smoke test the packaged binary on pre-AVX2 CPUs
+        shell: bash
+        run: |
+          ulimit -c 0
+          mkdir -p "$RUNNER_TEMP/ttl-linux-x86_64"
+          tar -xzf ttl-x86_64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP/ttl-linux-x86_64"
+          binary="$RUNNER_TEMP/ttl-linux-x86_64/ttl"
+          qemu-x86_64 -cpu Nehalem "$binary" --version
+          qemu-x86_64 -cpu Nehalem "$binary" --help > "$RUNNER_TEMP/ttl-help.txt"
+          grep -F 'Usage:' "$RUNNER_TEMP/ttl-help.txt"
+          # A loopback trace needs a raw socket, so run it as root. Nehalem has
+          # no AVX; SandyBridge has AVX but no AVX2, like the #197 reporter.
+          sudo qemu-x86_64 -cpu Nehalem "$binary" -c 1 --report 127.0.0.1
+          sudo qemu-x86_64 -cpu SandyBridge "$binary" -c 1 --report 127.0.0.1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ttl-x86_64-unknown-linux-musl
+          path: ttl-x86_64-unknown-linux-musl.tar.gz

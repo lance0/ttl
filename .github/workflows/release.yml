@@ -30,6 +30,9 @@ jobs:
       - name: Run security audit
         run: cargo audit
 
+  build-linux-x86_64:
+    uses: ./.github/workflows/build-linux-x86_64.yml
+
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -37,10 +40,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64 (static musl for glibc compatibility)
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            cross: false
           # Linux aarch64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
@@ -107,7 +106,7 @@ jobs:
 
   docker:
     name: Publish Container Image (GHCR)
-    needs: [audit, build]
+    needs: [audit, build, build-linux-x86_64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -163,7 +162,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [audit, build]
+    needs: [audit, build, build-linux-x86_64]
     runs-on: ubuntu-latest
     permissions:
       contents: write
