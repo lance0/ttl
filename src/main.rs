@@ -43,6 +43,7 @@ use trace::engine::ProbeEngine;
 use trace::pending::{PendingMap, new_pending_map};
 use trace::receiver::{ReceiverConfig, SessionMap, spawn_receiver};
 use tui::app::{ReplayState, ResolveInfo, run_tui};
+use tui::program_status::report_error;
 use tui::views::target_input::{AddTargetRequest, AddedTarget};
 
 #[tokio::main]
@@ -376,7 +377,8 @@ async fn main() -> Result<()> {
             resolve_info,
             update_rx,
         )
-        .await;
+        .await
+        .inspect_err(report_error);
     };
 
     // Check for update notification (only for non-interactive mode)
@@ -562,7 +564,8 @@ async fn run_replay_mode(args: &Args, replay_path: &str) -> Result<()> {
             None, // add_target_tx (replay mode has no live probing)
             None, // live_dns (replay keeps recorded names)
         )
-        .await?;
+        .await
+        .inspect_err(report_error)?;
 
         // Saving preferences must not abort a run, but a silent failure would
         // lose the theme, display mode, API key and update-check changes.

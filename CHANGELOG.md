@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The interactive TUI reports its status to the terminal with OSC 7501 (Program Status Protocol): working (with progress under `-c` and in replay), idle while paused, done with a one-line result, or error. Terminals that do not know the sequence ignore it, and other output modes never send it.
+
 ## [0.27.2] - 2026-12-08
 
 ### Fixed

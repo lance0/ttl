@@ -15,7 +15,8 @@ recipes are in [SCRIPTING.md](SCRIPTING.md).
 [Statistics](#statistics)
 
 **TUI:** [Interactive Target Selection](#interactive-target-selection) · [Keybindings](#tui-keybindings) ·
-[Settings](#settings-modal) · [Themes](#themes) · [Update Notifications](#update-notifications)
+[Settings](#settings-modal) · [Themes](#themes) · [Terminal Status](#terminal-status) ·
+[Update Notifications](#update-notifications)
 
 **Output:** [Output Formats](#output-formats) (JSON, CSV, report, streaming JSON, diff, daemon and
 Prometheus, packet capture, replay) · [CLI Reference](#cli-reference)
@@ -616,6 +617,20 @@ including for symlink targets, and inherit directory ownership on first save. Yo
 | `no_update_check` | `true` / `false` | Settings ([Disabling the update check](#disabling-the-update-check)) |
 
 [`examples/config.toml`](../examples/config.toml) is a commented example.
+
+## Terminal Status
+
+The TUI tells the terminal what it is doing with OSC 7501, the
+[Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status),
+so a tab can show progress or a finished trace without being in focus.
+Terminals that do not know the sequence ignore it.
+
+A trace reports `working` with the target and hop count, plus a percentage with
+`-c`, and `idle` while paused. A completed `-c` run, a path MTU found with
+`--pmtud`, and a finished animated replay report `done` with a one-line result.
+A failure reports `error`. Quitting clears the status unless there is a result
+to keep. Nothing is sent in the non-interactive modes or when stdout is not a
+terminal.
 
 ## Update Notifications
 
