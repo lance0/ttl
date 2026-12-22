@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`Session.started_at`, `SessionDiff.started_before`, and `SessionDiff.started_after` are now `jiff::Timestamp`** (breaking for library users) instead of `chrono::DateTime<Utc>`; ttl no longer depends on `chrono`.
+- Start times in JSON output drop trailing zeros from fractional seconds (`10:48:42.12Z`, previously `10:48:42.120Z`). Saved sessions still load in both directions between this version and older ones, and report and diff text is unchanged. A session file with a start time after `9999-12-30T22:00:00.999999999Z` is now refused as invalid.
+
 ## [0.27.2] - 2026-12-08
 
 ### Fixed
