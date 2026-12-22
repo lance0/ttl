@@ -388,9 +388,33 @@ pub struct FlowPathStats {
     /// Count of responses per responder IP on this flow
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub responder_counts: HashMap<IpAddr, u64>,
+    /// RTTs in `mean_rtt` and `m2`. Kept apart from `received` because
+    /// sessions saved before per-flow RTT have replies but no RTT data.
+    #[serde(default)]
+    pub rtt_samples: u64,
+    /// Mean RTT in microseconds (Welford's online algorithm)
+    #[serde(default)]
+    pub mean_rtt: f64,
+    /// Sum of squared RTT deviations from the mean, for the variance
+    #[serde(default)]
+    pub m2: f64,
 }
 
 impl FlowPathStats {
+    /// Completed probes a flow needs before it is compared with the others
+    const OUTLIER_MIN_COMPLETED: u64 = 20;
+    /// RTT samples needed on each side of a latency comparison
+    const OUTLIER_MIN_RTT_SAMPLES: f64 = 20.0;
+    /// Extra loss that matters, as a fraction (10 percentage points)
+    const OUTLIER_LOSS_MARGIN: f64 = 0.10;
+    /// Extra latency that matters: the larger of 1 ms and 10% of the others' mean
+    const OUTLIER_RTT_MARGIN_US: f64 = 1000.0;
+    const OUTLIER_RTT_MARGIN_RATIO: f64 = 0.10;
+    /// Standard errors a flow must be above the others. Up to 16 flows at
+    /// every hop are re-checked on each redraw, so the usual 2 or 3 would
+    /// regularly flag a healthy flow by chance.
+    const OUTLIER_Z: f64 = 4.0;
+
     #[allow(dead_code, reason = "public library API")]
     pub fn new() -> Self {
         Self::default()
@@ -402,8 +426,15 @@ impl FlowPathStats {
     }
 
     /// Record a response from a responder on this flow
-    pub fn record_response(&mut self, responder: IpAddr) {
+    pub fn record_response(&mut self, responder: IpAddr, rtt: Duration) {
         self.received += 1;
+
+        let rtt_micros = rtt.as_micros() as f64;
+        self.rtt_samples += 1;
+        let delta = rtt_micros - self.mean_rtt;
+        self.mean_rtt += delta / self.rtt_samples as f64;
+        self.m2 += delta * (rtt_micros - self.mean_rtt);
+
         let count = self.responder_counts.entry(responder).or_insert(0);
         *count += 1;
         self.update_primary();
@@ -423,14 +454,88 @@ impl FlowPathStats {
         self.timeouts += 1;
     }
 
+    /// Probes with a known outcome (excludes in-flight probes)
+    pub fn completed(&self) -> u64 {
+        self.received + self.timeouts
+    }
+
     /// Loss percentage for this flow (based on completed probes only)
-    #[allow(dead_code, reason = "public library API")]
     pub fn loss_pct(&self) -> f64 {
-        let completed = self.received + self.timeouts;
+        let completed = self.completed();
         if completed == 0 {
             0.0
         } else {
             (self.timeouts as f64 / completed as f64) * 100.0
+        }
+    }
+
+    /// Average RTT, or `None` when no RTT was recorded for this flow
+    pub fn avg_rtt(&self) -> Option<Duration> {
+        (self.rtt_samples > 0).then(|| Duration::from_micros(self.mean_rtt as u64))
+    }
+
+    /// Whether this flow loses clearly more probes than `others` combined.
+    fn is_lossier_than<'a>(&self, others: impl Iterator<Item = &'a Self>) -> bool {
+        let (mut lost, mut n) = (0.0, 0.0);
+        for flow in others {
+            lost += flow.timeouts as f64;
+            n += flow.completed() as f64;
+        }
+        let (own_lost, own_n) = (self.timeouts as f64, self.completed() as f64);
+        if n == 0.0 || own_n == 0.0 {
+            return false;
+        }
+        // Two-proportion z-test, multiplied out so nothing divides by zero.
+        let excess = own_lost / own_n - lost / n;
+        let pooled = (own_lost + lost) / (own_n + n);
+        let std_err = (pooled * (1.0 - pooled) * (1.0 / own_n + 1.0 / n)).sqrt();
+        // The tolerance keeps an exact match from being lost to float rounding:
+        // 0.3 - 0.2 is slightly below 0.1.
+        excess >= Self::OUTLIER_LOSS_MARGIN - 1e-9 && excess >= Self::OUTLIER_Z * std_err
+    }
+
+    /// Whether this flow's mean RTT is clearly above that of `others` combined.
+    fn is_slower_than<'a>(&self, others: impl Iterator<Item = &'a Self>) -> bool {
+        // Merge the others' running mean and variance (parallel Welford).
+        let (mut n, mut mean, mut m2) = (0.0, 0.0, 0.0);
+        for flow in others.filter(|f| f.rtt_samples > 0) {
+            let flow_n = flow.rtt_samples as f64;
+            let delta = flow.mean_rtt - mean;
+            let total = n + flow_n;
+            m2 += flow.m2 + delta * delta * n * flow_n / total;
+            mean += delta * flow_n / total;
+            n = total;
+        }
+        let own_n = self.rtt_samples as f64;
+        if own_n < Self::OUTLIER_MIN_RTT_SAMPLES || n < Self::OUTLIER_MIN_RTT_SAMPLES {
+            return false;
+        }
+        let excess = self.mean_rtt - mean;
+        let margin = Self::OUTLIER_RTT_MARGIN_US.max(mean * Self::OUTLIER_RTT_MARGIN_RATIO);
+        // Welch standard error; zero variance leaves only the margin check.
+        let std_err = (self.m2 / (own_n - 1.0) / own_n + m2 / (n - 1.0) / n).sqrt();
+        excess >= margin && excess >= Self::OUTLIER_Z * std_err
+    }
+}
+
+/// A flow clearly worse than the other flows at the same hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowOutlier {
+    pub flow_id: u8,
+    /// Loses clearly more probes than the other flows
+    pub lossy: bool,
+    /// Clearly higher mean RTT than the other flows
+    pub slow: bool,
+}
+
+impl FlowOutlier {
+    /// Marker text shown next to the flow
+    pub fn label(self) -> &'static str {
+        match (self.lossy, self.slow) {
+            (true, true) => "lossy, slow",
+            (true, false) => "lossy",
+            (false, true) => "slow",
+            (false, false) => "",
         }
     }
 }
@@ -1007,6 +1112,8 @@ impl Hop {
     const MIN_RESPONSES_FOR_PER_PACKET: u64 = 8;
     /// Minimum responses per flow before using per-flow concentration heuristic
     const MIN_FLOW_RESPONSES_FOR_CLASSIFICATION: u64 = 4;
+    /// Flows with enough probes needed to tell which one is the odd one out
+    const MIN_FLOWS_FOR_OUTLIERS: usize = 3;
     /// Primary concentration threshold below which behavior looks per-packet
     const PER_PACKET_PRIMARY_RATIO_THRESHOLD: f64 = 0.70;
 
@@ -1238,17 +1345,44 @@ impl Hop {
         self.flow_paths
             .entry(flow_id)
             .or_default()
-            .record_response(responder);
-
-        // Also update aggregate stats (existing behavior)
-        // Note: record_response already handles all hop-level tracking
-        // We just need flow tracking on top
-        let _ = rtt; // RTT is recorded in aggregate stats via record_response
+            .record_response(responder, rtt);
+        // Hop-level stats are recorded separately by `record_response`.
     }
 
     /// Record a timeout on a specific flow
     pub fn record_flow_timeout(&mut self, flow_id: u8) {
         self.flow_paths.entry(flow_id).or_default().record_timeout();
+    }
+
+    /// Flows clearly lossier or slower than the hop's other flows combined, in
+    /// flow order. Empty unless at least three flows have enough probes.
+    pub fn flow_outliers(&self) -> Vec<FlowOutlier> {
+        let mut flows: Vec<_> = self
+            .flow_paths
+            .iter()
+            .filter(|(_, f)| f.completed() >= FlowPathStats::OUTLIER_MIN_COMPLETED)
+            .collect();
+        if flows.len() < Self::MIN_FLOWS_FOR_OUTLIERS {
+            return Vec::new();
+        }
+        flows.sort_by_key(|(id, _)| **id);
+        flows
+            .iter()
+            .map(|&(&flow_id, flow)| {
+                let others = || {
+                    flows
+                        .iter()
+                        .filter(move |(id, _)| **id != flow_id)
+                        .map(|(_, f)| *f)
+                };
+                FlowOutlier {
+                    flow_id,
+                    lossy: flow.is_lossier_than(others()),
+                    slow: flow.is_slower_than(others()),
+                }
+            })
+            .filter(|o| o.lossy || o.slow)
+            .collect()
     }
 
     fn unique_flow_primary_count(&self) -> usize {
@@ -2360,10 +2494,10 @@ mod tests {
 
         // Record 6 responses from ip1, 2 from ip2, 2 timeouts = 20% loss
         for _ in 0..6 {
-            fps.record_response(ip1);
+            fps.record_response(ip1, Duration::from_millis(10));
         }
         for _ in 0..2 {
-            fps.record_response(ip2);
+            fps.record_response(ip2, Duration::from_millis(20));
         }
         for _ in 0..2 {
             fps.record_timeout();
@@ -2375,6 +2509,9 @@ mod tests {
         assert_eq!(fps.primary_responder, Some(ip1)); // ip1 has most responses
         assert_eq!(fps.responder_counts.get(&ip1), Some(&6));
         assert_eq!(fps.responder_counts.get(&ip2), Some(&2));
+        // 6 x 10 ms and 2 x 20 ms: mean 12.5 ms, variance 150 / 8 ms^2
+        assert_eq!(fps.avg_rtt(), Some(Duration::from_micros(12_500)));
+        assert!((fps.m2 - 150e6).abs() < 1.0, "{}", fps.m2);
     }
 
     #[test]
@@ -2539,6 +2676,148 @@ mod tests {
         assert_eq!(hop.ecmp_kind(), EcmpKind::PerPacket);
         assert!(hop.has_ecmp());
         assert_eq!(hop.path_count(), 2);
+    }
+
+    /// Hop where flow `i` has `flows[i].0` lost probes followed by replies with
+    /// the RTTs (microseconds) in `flows[i].1`.
+    fn hop_with_flows(flows: &[(u64, Vec<u64>)]) -> Hop {
+        let ip = "192.0.2.1".parse().unwrap();
+        let mut hop = Hop::new(1);
+        for (id, (lost, rtts)) in flows.iter().enumerate() {
+            for _ in 0..*lost {
+                hop.record_flow_timeout(id as u8);
+            }
+            for &us in rtts {
+                hop.record_flow_response(id as u8, ip, Duration::from_micros(us));
+            }
+        }
+        hop
+    }
+
+    /// `n` RTTs spread over `base` +/- 3 ms.
+    fn noisy(base: u64, n: u64) -> Vec<u64> {
+        (0..n).map(|i| base - 3000 + (i * 2_377) % 6000).collect()
+    }
+
+    #[test]
+    fn flow_rtt_is_recorded_per_flow() {
+        let hop = hop_with_flows(&[(1, vec![1000, 3000]), (0, vec![9000]), (2, vec![])]);
+        let avg = |id| hop.flow_paths[&id].avg_rtt();
+        assert_eq!(avg(0), Some(Duration::from_micros(2000)));
+        assert_eq!(avg(1), Some(Duration::from_micros(9000)));
+        assert_eq!(avg(2), None, "no reply, no RTT");
+        assert_eq!(hop.flow_paths[&0].m2, 2e6);
+    }
+
+    #[test]
+    fn worse_flows_are_flagged() {
+        let outlier = |flow_id, lossy, slow| FlowOutlier {
+            flow_id,
+            lossy,
+            slow,
+        };
+        let healthy = || (0, noisy(20_000, 40));
+        // Half the probes lost
+        let hop = hop_with_flows(&[healthy(), healthy(), (20, noisy(20_000, 20)), healthy()]);
+        assert_eq!(hop.flow_outliers(), [outlier(2, true, false)]);
+        // Exactly 10 points above the others: 30% against 20%
+        let lost = |n| (n, vec![20_000; 1000 - n as usize]);
+        let hop = hop_with_flows(&[lost(300), lost(200), lost(200)]);
+        assert_eq!(hop.flow_outliers(), [outlier(0, true, false)]);
+        // Everything lost: no RTT at all
+        let hop = hop_with_flows(&[healthy(), (20, vec![]), healthy()]);
+        assert_eq!(hop.flow_outliers(), [outlier(1, true, false)]);
+        // 10 ms slower
+        let hop = hop_with_flows(&[healthy(), healthy(), healthy(), (0, noisy(30_000, 40))]);
+        assert_eq!(hop.flow_outliers(), [outlier(3, false, true)]);
+        // Zero variance on both sides still flags a real difference
+        let flat = |us| (0, vec![us; 40]);
+        let hop = hop_with_flows(&[flat(5000), flat(5000), flat(6000)]);
+        assert_eq!(hop.flow_outliers(), [outlier(2, false, true)]);
+        // Both at once
+        let hop = hop_with_flows(&[(20, noisy(40_000, 20)), healthy(), healthy()]);
+        assert_eq!(hop.flow_outliers(), [outlier(0, true, true)]);
+        assert_eq!(hop.flow_outliers()[0].label(), "lossy, slow");
+    }
+
+    #[test]
+    fn when_flows_split_the_slower_group_is_flagged_even_as_the_majority() {
+        // A slow member can carry most of the flows, so the faster flow is
+        // never flagged and the slower ones are, whichever group is larger.
+        let slow = || (0, noisy(20_000, 40));
+        let fast = || (0, noisy(5000, 40));
+        let ids = |flows: &[(u64, Vec<u64>)]| -> Vec<u8> {
+            let found = hop_with_flows(flows).flow_outliers();
+            assert!(found.iter().all(|o| o.slow && !o.lossy));
+            found.iter().map(|o| o.flow_id).collect()
+        };
+        assert_eq!(ids(&[slow(), slow(), slow(), fast()]), [0, 1, 2]);
+        assert_eq!(ids(&[slow(), slow(), fast(), fast()]), [0, 1]);
+        assert_eq!(ids(&[slow(), fast(), fast(), fast()]), [0]);
+    }
+
+    #[test]
+    fn healthy_or_undersampled_flows_are_not_flagged() {
+        let quiet = |flows: &[(u64, Vec<u64>)]| {
+            let found = hop_with_flows(flows).flow_outliers();
+            assert!(found.is_empty(), "{found:?}");
+        };
+        let healthy = || (0, noisy(20_000, 40));
+        // Uneven but unremarkable loss and latency
+        quiet(&[
+            (3, noisy(20_000, 37)),
+            (5, noisy(20_500, 35)),
+            (1, noisy(19_500, 39)),
+            (8, noisy(21_000, 32)),
+        ]);
+        // Significant but too small to matter: 0.9 ms, then 1.5 ms on 20 ms
+        quiet(&[
+            (0, vec![5000; 40]),
+            (0, vec![5000; 40]),
+            (0, vec![5900; 40]),
+        ]);
+        quiet(&[
+            (0, vec![20_000; 40]),
+            (0, vec![20_000; 40]),
+            (0, vec![21_500; 40]),
+        ]);
+        // Too few probes on the bad flow
+        quiet(&[healthy(), healthy(), healthy(), (19, vec![])]);
+        // Enough probes, too few replies to judge latency
+        quiet(&[healthy(), healthy(), (1, noisy(40_000, 19))]);
+        // Fewer than three usable flows
+        quiet(&[healthy(), (40, vec![])]);
+        quiet(&[healthy(), (40, vec![]), (0, noisy(20_000, 5))]);
+        // Nothing to compare
+        quiet(&[(40, vec![]), (40, vec![]), (40, vec![])]);
+        quiet(&[]);
+    }
+
+    #[test]
+    fn flow_stats_without_rtt_fields_still_load() {
+        // A session saved before per-flow RTT was recorded
+        let old = r#"{"sent":40,"received":40,"timeouts":0,"primary_responder":"192.0.2.1"}"#;
+        let mut hop = hop_with_flows(&[(0, vec![9000; 40]), (0, vec![1000; 40])]);
+        for id in 2..4 {
+            let flow: FlowPathStats = serde_json::from_str(old).unwrap();
+            assert_eq!(flow.avg_rtt(), None);
+            hop.flow_paths.insert(id, flow);
+        }
+        // Flow 0 is judged against flow 1 only; old flows never look slow.
+        let slow: Vec<_> = hop.flow_outliers().iter().map(|o| o.flow_id).collect();
+        assert_eq!(slow, [0]);
+        // All flows from an old file: nothing to compare.
+        for id in 0..2 {
+            let flow = serde_json::from_str(old).unwrap();
+            hop.flow_paths.insert(id, flow);
+        }
+        assert!(hop.flow_outliers().is_empty());
+        // New fields survive a round trip.
+        let json = serde_json::to_string(&hop_with_flows(&[(0, vec![1000, 3000])])).unwrap();
+        let back: Hop = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.flow_paths[&0].rtt_samples, 2);
+        assert_eq!(back.flow_paths[&0].mean_rtt, 2000.0);
+        assert_eq!(back.flow_paths[&0].m2, 2e6);
     }
 
     #[test]

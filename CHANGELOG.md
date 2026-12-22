@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- With `--flows`, the hop detail shows loss and average RTT for each flow and marks flows clearly worse than the others as `lossy` or `slow`, which can point to a bad LAG member or ECMP path. `--report` lists the flows at hops with a marked flow, and JSON `flow_paths` entries now include RTT data (issue #201).
+
 ### Changed
 - Dependency updates: `tokio` 1.54.2, `socket2` 0.6.7, `maxminddb` 0.34, and `serde` 1.0.230.
 - Socket options now go through safe `socket2` methods or one `setsockopt` helper per OS family, which removes repeated `unsafe` blocks. No behavior change.

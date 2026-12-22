@@ -1130,7 +1130,9 @@ where
                                 .selected
                                 .and_then(|selected| hops.get(selected))
                                 .map(|hop| {
-                                    HopDetailView::new(hop, &Theme::default()).max_scroll(area)
+                                    HopDetailView::new(hop, &Theme::default())
+                                        .with_src_port_base(session.config.src_port_base)
+                                        .max_scroll(area)
                                 })
                                 .unwrap_or(0);
                             (hops.len(), max_scroll)
@@ -1955,7 +1957,9 @@ fn draw_ui(
         let hops: Vec<_> = session.hops.iter().filter(|h| h.sent > 0).collect();
         if let Some(hop) = hops.get(selected) {
             f.render_widget(
-                HopDetailView::new(hop, theme).with_scroll(ui_state.hop_detail_scroll),
+                HopDetailView::new(hop, theme)
+                    .with_src_port_base(session.config.src_port_base)
+                    .with_scroll(ui_state.hop_detail_scroll),
                 area,
             );
         }
