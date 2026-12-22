@@ -8,6 +8,13 @@ updates:
       cargo-dependencies:
         patterns:
           - "*"
+    ignore:
+      # tokio, socket2 and mio still use windows-sys 0.61, so a newer version
+      # here only adds another copy to Cargo.lock (e.g. #200: 0.61 -> 0.101,
+      # which counts as a semver-minor update). Drop this rule once tokio and
+      # socket2 move past 0.61.
+      - dependency-name: "windows-sys"
+        update-types: ["version-update:semver-minor"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

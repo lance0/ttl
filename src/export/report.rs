@@ -28,7 +28,7 @@ pub fn generate_report<W: Write>(session: &Session, mut writer: W) -> std::io::R
     writeln!(
         writer,
         "Started: {}",
-        session.started_at.format("%Y-%m-%d %H:%M:%S UTC")
+        session.started_at.strftime("%Y-%m-%d %H:%M:%S UTC")
     )?;
     if let Some(ref iface) = session.config.interface {
         let safe_iface = sanitize_display(iface);
@@ -55,7 +55,8 @@ pub fn generate_report<W: Write>(session: &Session, mut writer: W) -> std::io::R
             if let Some(ref hostname) = stats.hostname {
                 // Shorten the hostname, never the IP (at most 39 chars)
                 let ip = stats.ip.to_string();
-                format!("{} ({})", fit(hostname, HOST_WIDTH - ip.len() - 3), ip)
+                let hostname = sanitize_display(hostname);
+                format!("{} ({})", fit(&hostname, HOST_WIDTH - ip.len() - 3), ip)
             } else {
                 stats.ip.to_string()
             }
@@ -222,6 +223,18 @@ mod tests {
             Target::new("example.test".into(), "192.0.2.10".parse().unwrap()),
             Config::default(),
         )
+    }
+
+    #[test]
+    fn saved_hostname_control_characters_are_stripped() {
+        let mut session = session();
+        let hop = session.hop_mut(1).unwrap();
+        hop.record_sent();
+        hop.record_response("192.0.2.1".parse().unwrap(), Duration::from_millis(5));
+        hop.responders.values_mut().next().unwrap().hostname =
+            Some("a\u{1b}b\u{7}c\u{9b}d\ne".into());
+        let report = generate_report_string(&session);
+        assert!(report.contains("abcde (192.0.2.1)"), "{report:?}");
     }
 
     #[test]
@@ -397,5 +410,16 @@ mod tests {
         assert!(!report.contains("MPLS ["));
         assert!(report.contains("192.0.2.1"));
         assert!(report.contains("5.0ms"));
+    }
+
+    #[test]
+    fn started_line_is_utc_whole_seconds() {
+        let mut session = session();
+        session.started_at = "2026-01-02T03:04:05.273423980Z".parse().unwrap();
+        let report = generate_report_string(&session);
+        assert_eq!(
+            report.lines().nth(1),
+            Some("Started: 2026-01-02 03:04:05 UTC")
+        );
     }
 }

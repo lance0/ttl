@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -1583,7 +1583,7 @@ impl Target {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub target: Target,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     /// Monotonic start time for offset calculations (avoids clock jumps)
     #[serde(skip)]
     pub started_instant: Option<std::time::Instant>,
@@ -1687,7 +1687,7 @@ impl Session {
 
         Self {
             target,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             started_instant: Some(std::time::Instant::now()),
             hops,
             config,
@@ -1800,7 +1800,7 @@ impl Session {
         self.total_sent = 0;
         self.complete = false;
         self.dest_ttl = None;
-        self.started_at = Utc::now();
+        self.started_at = Timestamp::now();
         self.started_instant = Some(std::time::Instant::now());
 
         // Reset PMTUD state if enabled
@@ -1898,16 +1898,16 @@ impl Session {
 
     /// Get monotonic offset in milliseconds since session start.
     /// Uses Instant for monotonic timing (avoids clock jumps).
-    /// Falls back to Utc for deserialized sessions (where started_instant is None).
+    /// Falls back to the wall clock for deserialized sessions (where started_instant is None).
     pub fn offset_ms(&self) -> u64 {
         if let Some(instant) = self.started_instant {
             instant.elapsed().as_millis() as u64
         } else {
             // Fallback for deserialized sessions
-            Utc::now()
-                .signed_duration_since(self.started_at)
-                .num_milliseconds()
-                .unsigned_abs()
+            Timestamp::now()
+                .duration_since(self.started_at)
+                .as_millis()
+                .unsigned_abs() as u64
         }
     }
 }
@@ -3305,5 +3305,74 @@ mod tests {
         ];
 
         assert_eq!(target.display_name(), "google.com (+3 more)");
+    }
+
+    /// Parse a saved session whose `started_at` is `value`.
+    fn session_started_at(value: &str) -> serde_json::Result<Session> {
+        let session = Session::new(
+            Target::new("example.test".into(), "192.0.2.1".parse().unwrap()),
+            Config::default(),
+        );
+        let mut json = serde_json::to_value(session).unwrap();
+        json["started_at"] = value.into();
+        serde_json::from_str(&json.to_string())
+    }
+
+    #[test]
+    fn started_at_reads_files_from_older_versions() {
+        // The first value was written by ttl 0.27.2, which padded fractional
+        // seconds to 3, 6, or 9 digits. The last column is what is written now.
+        for (saved, nanos, written) in [
+            (
+                "2026-12-22T10:48:42.273423980Z",
+                1_797_936_522_273_423_980,
+                "2026-12-22T10:48:42.27342398Z",
+            ),
+            (
+                "2026-12-22T10:48:42.120Z",
+                1_797_936_522_120_000_000,
+                "2026-12-22T10:48:42.12Z",
+            ),
+            (
+                "2026-12-22T10:48:42Z",
+                1_797_936_522_000_000_000,
+                "2026-12-22T10:48:42Z",
+            ),
+            (
+                "2026-12-22T10:48:42.273423981+00:00",
+                1_797_936_522_273_423_981,
+                "2026-12-22T10:48:42.273423981Z",
+            ),
+            (
+                "2026-12-22T12:48:42+02:00",
+                1_797_936_522_000_000_000,
+                "2026-12-22T10:48:42Z",
+            ),
+        ] {
+            let session = session_started_at(saved).unwrap();
+            assert_eq!(session.started_at.as_nanosecond(), nanos, "{saved}");
+            let json = serde_json::to_value(&session).unwrap();
+            assert_eq!(json["started_at"], written);
+        }
+    }
+
+    #[test]
+    fn corrupt_started_at_is_an_error_and_extremes_do_not_panic() {
+        for bad in [
+            "",
+            "garbage",
+            "2026-12-22T10:48:42",
+            "2026-99-22T10:48:42Z",
+            "2026-12-22T10:48:42+99:99",
+            "9999-12-31T23:59:59Z",
+            "+262142-12-31T23:59:59Z",
+        ] {
+            assert!(session_started_at(bad).is_err(), "{bad}");
+        }
+        for extreme in [Timestamp::MIN, Timestamp::MAX] {
+            let session = session_started_at(&extreme.to_string()).unwrap();
+            assert_eq!(session.started_at, extreme);
+            assert!(session.offset_ms() > 0);
+        }
     }
 }
