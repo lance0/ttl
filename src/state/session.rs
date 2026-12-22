@@ -489,7 +489,9 @@ impl FlowPathStats {
         let excess = own_lost / own_n - lost / n;
         let pooled = (own_lost + lost) / (own_n + n);
         let std_err = (pooled * (1.0 - pooled) * (1.0 / own_n + 1.0 / n)).sqrt();
-        excess >= Self::OUTLIER_LOSS_MARGIN && excess >= Self::OUTLIER_Z * std_err
+        // The tolerance keeps an exact match from being lost to float rounding:
+        // 0.3 - 0.2 is slightly below 0.1.
+        excess >= Self::OUTLIER_LOSS_MARGIN - 1e-9 && excess >= Self::OUTLIER_Z * std_err
     }
 
     /// Whether this flow's mean RTT is clearly above that of `others` combined.
@@ -2718,6 +2720,10 @@ mod tests {
         // Half the probes lost
         let hop = hop_with_flows(&[healthy(), healthy(), (20, noisy(20_000, 20)), healthy()]);
         assert_eq!(hop.flow_outliers(), [outlier(2, true, false)]);
+        // Exactly 10 points above the others: 30% against 20%
+        let lost = |n| (n, vec![20_000; 1000 - n as usize]);
+        let hop = hop_with_flows(&[lost(300), lost(200), lost(200)]);
+        assert_eq!(hop.flow_outliers(), [outlier(0, true, false)]);
         // Everything lost: no RTT at all
         let hop = hop_with_flows(&[healthy(), (20, vec![]), healthy()]);
         assert_eq!(hop.flow_outliers(), [outlier(1, true, false)]);
