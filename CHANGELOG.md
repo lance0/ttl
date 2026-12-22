@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- With `--flows`, the hop detail shows loss and average RTT for each flow and marks flows clearly worse than the others as `lossy` or `slow`, which can point to a bad LAG member or ECMP path. `--report` lists the flows at hops with a marked flow, and JSON `flow_paths` entries now include RTT data (issue #201).
+
 ## [0.27.2] - 2026-12-08
 
 ### Fixed

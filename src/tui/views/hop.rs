@@ -14,6 +14,7 @@ pub struct HopDetailView<'a> {
     hop: &'a Hop,
     theme: &'a Theme,
     scroll: u16,
+    src_port_base: u16,
 }
 
 impl<'a> HopDetailView<'a> {
@@ -22,11 +23,18 @@ impl<'a> HopDetailView<'a> {
             hop,
             theme,
             scroll: 0,
+            src_port_base: 0,
         }
     }
 
     pub fn with_scroll(mut self, scroll: u16) -> Self {
         self.scroll = scroll;
+        self
+    }
+
+    /// Source port of flow 0, for the per-flow rows.
+    pub fn with_src_port_base(mut self, port: u16) -> Self {
+        self.src_port_base = port;
         self
     }
 }
@@ -406,62 +414,27 @@ impl HopDetailView<'_> {
         }
 
         // ECMP detail
-        match self.hop.ecmp_kind() {
-            EcmpKind::PerFlow => {
-                lines.push(Line::default());
-                lines.push(heading("Per-Flow Paths (ECMP)", warn));
-                let ecmp_paths = self.hop.ecmp_paths();
-                let num_paths = self.hop.path_count();
-                for (flow_id, responder_ip) in &ecmp_paths {
-                    let hostname = self
-                        .hop
-                        .responders
-                        .get(responder_ip)
-                        .and_then(|s| s.hostname.as_ref())
-                        .map(|h| format!(" ({h})"))
-                        .unwrap_or_default();
-                    // Mark a path only one flow takes
-                    let is_unique = ecmp_paths
-                        .iter()
-                        .filter(|(_, ip)| ip == responder_ip)
-                        .count()
-                        == 1;
-                    let marker = if is_unique && num_paths > 1 {
-                        "  alt path"
-                    } else {
-                        ""
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("  Flow {flow_id:<4}"), dim),
-                        Span::styled(format!("{responder_ip}{hostname}"), text),
-                        Span::styled(marker, warn),
-                    ]));
-                }
-            }
-            EcmpKind::PerPacket => {
-                lines.push(Line::default());
-                lines.push(heading("Per-Packet ECMP", warn));
-                lines.push(grid(
-                    &[
-                        ("Responders", self.hop.responders.len().to_string(), text),
-                        ("Paths", self.hop.path_count().to_string(), text),
-                    ],
-                    10,
-                    dim,
-                ));
-            }
-            EcmpKind::None => {
-                if self.hop.flow_paths.len() > 1 {
-                    // Several flows, all on the same path
-                    lines.push(Line::default());
-                    lines.push(note(
-                        "Flows",
-                        format!("{} (single path)", self.hop.flow_paths.len()),
-                        text,
-                        dim,
-                    ));
-                }
-            }
+        let ecmp_kind = self.hop.ecmp_kind();
+        if ecmp_kind == EcmpKind::PerPacket {
+            lines.push(Line::default());
+            lines.push(heading("Per-Packet ECMP", warn));
+            lines.push(grid(
+                &[
+                    ("Responders", self.hop.responders.len().to_string(), text),
+                    ("Paths", self.hop.path_count().to_string(), text),
+                ],
+                10,
+                dim,
+            ));
+        }
+        if self.hop.flow_paths.len() > 1 {
+            lines.push(Line::default());
+            lines.push(if ecmp_kind == EcmpKind::PerFlow {
+                heading("Per-Flow Paths (ECMP)", warn)
+            } else {
+                heading("Flows", section)
+            });
+            self.append_flows(&mut lines, ecmp_kind == EcmpKind::PerFlow);
         }
 
         // Other responders (aggregate view)
@@ -504,6 +477,78 @@ impl HopDetailView<'_> {
         }
 
         wrap_lines(lines, inner_width)
+    }
+
+    /// One row per flow: source port, loss, average RTT, a marker on flows
+    /// clearly worse than the others, and the responder.
+    fn append_flows(&self, lines: &mut Vec<Line<'static>>, per_flow_ecmp: bool) {
+        let dim = Style::default().fg(self.theme.text_dim);
+        let text = Style::default().fg(self.theme.text);
+        let warn = Style::default().fg(self.theme.warning);
+        let outliers = self.hop.flow_outliers();
+        // The marker column only takes space when some flow is marked.
+        let marker_width = outliers
+            .iter()
+            .map(|o| o.label().len() + 2)
+            .max()
+            .unwrap_or(0);
+        lines.push(Line::styled(
+            format!(
+                "  {:<4}  {:<5}  {:>6}  {:>10}  {:marker_width$}Responder",
+                "Flow", "Port", "Loss", "Avg", ""
+            ),
+            dim,
+        ));
+
+        let ecmp_paths = self.hop.ecmp_paths();
+        let mut flows: Vec<_> = self.hop.flow_paths.iter().collect();
+        flows.sort_by_key(|(id, _)| **id);
+        for (&flow_id, flow) in flows {
+            let port = u32::from(self.src_port_base) + u32::from(flow_id);
+            let (loss, loss_style) = if flow.completed() > 0 {
+                let loss = flow.loss_pct();
+                let style = Style::default().fg(self.theme.loss_color(loss));
+                (format!("{loss:.1}%"), style)
+            } else {
+                ("–".into(), dim)
+            };
+            let avg = flow.avg_rtt().map_or_else(
+                || "–".into(),
+                |d| format!("{:.1} ms", d.as_secs_f64() * 1000.0),
+            );
+            let marker = outliers
+                .iter()
+                .find(|o| o.flow_id == flow_id)
+                .map_or("", |o| o.label());
+            let responder = flow.primary_responder.map_or_else(
+                || "–".into(),
+                |ip| {
+                    let hostname = self
+                        .hop
+                        .responders
+                        .get(&ip)
+                        .and_then(|s| s.hostname.as_ref())
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
+                    format!("{ip}{hostname}")
+                },
+            );
+            // Mark a path only one flow takes
+            let alt_path = per_flow_ecmp
+                && ecmp_paths
+                    .iter()
+                    .filter(|(_, ip)| Some(*ip) == flow.primary_responder)
+                    .count()
+                    == 1;
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {flow_id:<4}  {port:<5}  "), dim),
+                Span::styled(format!("{loss:>6}  "), loss_style),
+                Span::styled(format!("{avg:>10}  "), text),
+                Span::styled(format!("{marker:<marker_width$}"), warn),
+                Span::styled(responder, text),
+                Span::styled(if alt_path { "  alt path" } else { "" }, warn),
+            ]));
+        }
     }
 }
 
@@ -817,6 +862,70 @@ mod tests {
                 .all(|span| span.style == style)
         );
         assert!(wrap_lines(vec![Line::from(value)], 0).is_empty());
+    }
+
+    #[test]
+    fn flow_rows_show_port_loss_rtt_and_outliers() {
+        // 16 flows; flow 9 loses half its probes, flow 12 never gets a reply
+        // and flow 15 comes from a session saved without per-flow RTT.
+        let ip = "192.0.2.1".parse().unwrap();
+        let mut hop = Hop::new(3);
+        for i in 0..40 {
+            for flow in 0..16 {
+                hop.record_sent();
+                hop.record_flow_sent(flow);
+                if flow == 12 || (flow == 9 && i % 2 == 0) {
+                    hop.record_timeout();
+                    hop.record_flow_timeout(flow);
+                } else {
+                    let rtt = Duration::from_micros(5000 + i * 10);
+                    hop.record_response(ip, rtt);
+                    hop.record_flow_response(flow, ip, rtt);
+                }
+            }
+        }
+        hop.flow_paths.get_mut(&15).unwrap().rtt_samples = 0;
+        let stats = hop.responders.get_mut(&ip).unwrap();
+        stats.hostname = Some("ae1.core1.example.net".into());
+
+        // Page through the popup on an 80x24 terminal.
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 24);
+        let view = || HopDetailView::new(&hop, &theme).with_src_port_base(50000);
+        let page = usize::from(HopDetailView::visible_rows(area));
+        let max = view().max_scroll(area);
+        let mut rows = Vec::new();
+        for scroll in (0..=max).step_by(page).chain([max]) {
+            let mut buf = Buffer::empty(area);
+            view().with_scroll(scroll).render(area, &mut buf);
+            rows.extend(
+                buf.content
+                    .chunks(80)
+                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>()),
+            );
+        }
+        let flow_row = |flow: usize| {
+            let prefix = format!("{flow:<4}  {}", 50000 + flow);
+            rows.iter()
+                .find(|r| r.contains(&prefix))
+                .unwrap_or_else(|| panic!("flow {flow} missing: {rows:#?}"))
+        };
+        for flow in 0..16 {
+            let row = flow_row(flow);
+            assert_eq!(row.contains("lossy"), [9, 12].contains(&flow), "{row}");
+            assert!(!row.contains("slow"), "{row}");
+        }
+        assert!(flow_row(0).contains("  0.0%      5.2 ms"));
+        assert!(flow_row(0).contains("192.0.2.1"));
+        assert!(flow_row(9).contains(" 50.0%"));
+        assert!(flow_row(12).contains("100.0%           –"));
+        assert!(flow_row(15).contains("  0.0%           –"));
+        assert!(rows.iter().any(|r| r.contains("ae1.core1.example.net")));
+
+        // One flow needs no per-flow section.
+        hop.flow_paths.retain(|id, _| *id == 0);
+        let lines = HopDetailView::new(&hop, &theme).build_lines(66);
+        assert!(lines.iter().all(|l| l.to_string() != "Flows"));
     }
 
     fn latency_hop(samples: &[u64]) -> Hop {

@@ -91,6 +91,30 @@ Each hop tracks at most 64 responder addresses. When a new one arrives at a full
 
 **Note:** `--flows` requires UDP or TCP probing (`-p udp` or `-p tcp`). ICMP probes have no port to vary, so flows are always 1 in ICMP mode. ttl warns at startup if `--flows > 1` resolves to effective ICMP probing.
 
+### Per-Flow Loss and Latency
+
+A router picks a LAG member or ECMP path by hashing the flow, so one bad member usually shows up as some flows being slow or lossy while the rest are fine. With more than one flow, the hop detail view (Enter) lists each flow's source port, loss, average RTT, and responder. The same data is in JSON under `flow_paths` (`mean_rtt` is in microseconds).
+
+```bash
+ttl 8.8.8.8 -p udp --flows 16 --fixed-port
+ttl 8.8.8.8 -p udp --flows 16 --fixed-port -c 100 --report
+```
+
+A flow is compared with all the other flows at that hop combined, and marked when it is clearly worse:
+
+- `lossy`: loss is at least 10 percentage points higher
+- `slow`: average RTT is higher by at least 1 ms or 10%, whichever is larger
+
+The difference must also be too large to be chance (4 standard errors), and at least three flows need 20 completed probes each. `--report` prints the per-flow lines only for hops with a marked flow.
+
+Limits:
+
+- It needs `-p udp` or `-p tcp`; ICMP probes have only one flow.
+- Use `--fixed-port` to follow one flow across hops. Otherwise the destination port changes with the TTL, and the same flow can hash differently at each hop.
+- Loss or delay on the return path, or ICMP rate limiting at the router, can look like a bad member. Check whether later hops show the same flows.
+- Flows are not guaranteed to cover every LAG member. More flows improve the odds.
+- ttl shows which flows are worse, not which member they used. ECMP paths of different lengths are marked `slow` too, and when flows split into a faster and a slower group, the slower group is marked even if it is the larger one.
+
 ### Paris vs Dublin
 
 - **Paris traceroute**: Varies source port to enumerate paths

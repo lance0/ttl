@@ -179,14 +179,7 @@ fn is_uniform_flow_loss(hop: &Hop) -> bool {
         .flow_paths
         .values()
         .filter(|fp| fp.sent >= 5) // Need enough samples
-        .map(|fp| {
-            let completed = fp.received + fp.timeouts;
-            if completed > 0 {
-                (fp.timeouts as f64 / completed as f64) * 100.0
-            } else {
-                0.0
-            }
-        })
+        .map(|fp| fp.loss_pct())
         .collect();
 
     if losses.len() < 2 {
