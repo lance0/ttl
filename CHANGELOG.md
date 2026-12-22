@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Dependency updates: `tokio` 1.54.2, `socket2` 0.6.7, `maxminddb` 0.34, `serde` 1.0.230, and `chrono` 0.4.46.
+- Socket options now go through safe `socket2` methods or one `setsockopt` helper per OS family, which removes repeated `unsafe` blocks. No behavior change.
 
 ### Security
 - `--replay` and `--diff` no longer pass control characters from a session file to the terminal through parse errors, and `--replay --report` and `--csv` no longer do so through saved hostnames. A crafted file could previously send terminal escape sequences. Parse errors that quote a very long value are now shortened.
