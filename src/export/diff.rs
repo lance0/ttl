@@ -3,7 +3,7 @@
 use crate::lookup::sanitize_display;
 use crate::state::{Hop, Session};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::io::Write;
 use std::net::IpAddr;
@@ -81,8 +81,8 @@ pub struct SessionDiff {
     pub after_file: String,
     pub target_before: String,
     pub target_after: String,
-    pub started_before: DateTime<Utc>,
-    pub started_after: DateTime<Utc>,
+    pub started_before: Timestamp,
+    pub started_after: Timestamp,
     pub complete_before: bool,
     pub complete_after: bool,
     pub dest_ttl_before: Option<u8>,
@@ -273,13 +273,13 @@ pub fn write_diff_text<W: Write>(diff: &SessionDiff, mut w: W, color: bool) -> R
         w,
         "  before: {}  ({})",
         sanitize_display(&diff.before_file),
-        diff.started_before.format("%Y-%m-%d %H:%M:%S UTC")
+        diff.started_before.strftime("%Y-%m-%d %H:%M:%S UTC")
     )?;
     writeln!(
         w,
         "  after:  {}  ({})",
         sanitize_display(&diff.after_file),
-        diff.started_after.format("%Y-%m-%d %H:%M:%S UTC")
+        diff.started_after.strftime("%Y-%m-%d %H:%M:%S UTC")
     )?;
     writeln!(w)?;
 
@@ -551,5 +551,25 @@ mod tests {
         write_diff_json(&diff, &mut out).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["hops"][0]["change"], "path_change");
+    }
+
+    #[test]
+    fn test_diff_text_start_times() {
+        let mut a = session_with_hops(&[(1, ip(1), 5)]);
+        let mut b = a.clone();
+        a.started_at = Timestamp::MIN;
+        b.started_at = "2026-01-02T03:04:05.273423980Z".parse().unwrap();
+        let mut out = Vec::new();
+        write_diff_text(&diff_sessions(&a, &b, "a.json", "b.json"), &mut out, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut lines = text.lines().skip(1);
+        assert_eq!(
+            lines.next(),
+            Some("  before: a.json  (-9999-01-02 01:59:59 UTC)")
+        );
+        assert_eq!(
+            lines.next(),
+            Some("  after:  b.json  (2026-01-02 03:04:05 UTC)")
+        );
     }
 }

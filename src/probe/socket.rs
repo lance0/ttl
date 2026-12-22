@@ -307,81 +307,39 @@ pub fn bind_to_source_ip(socket: &Socket, ip: IpAddr, scope_id: Option<u32>) -> 
 }
 
 /// Set (`on`) or clear the Don't Fragment flag for Path MTU Discovery
-/// - IPv4: Sets IP_MTU_DISCOVER = IP_PMTUDISC_DO (always set DF bit), or IP_PMTUDISC_DONT
 /// - IPv6: Sets IPV6_DONTFRAG = 1 (prevent source fragmentation), or 0
-#[cfg(target_os = "linux")]
+/// - IPv4 on Linux: Sets IP_MTU_DISCOVER = IP_PMTUDISC_DO (always set DF bit), or IP_PMTUDISC_DONT
+/// - IPv4 on macOS/FreeBSD: Sets IP_DONTFRAG = 1 or 0
+/// - IPv4 on NetBSD: Setting returns an error (no IP_DONTFRAG; PMTUD unsupported for IPv4)
+#[cfg(unix)]
 pub fn set_dont_fragment(socket: &Socket, ipv6: bool, on: bool) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-
     if ipv6 {
-        // IPV6_DONTFRAG = 62 on Linux
-        const IPV6_DONTFRAG: libc::c_int = 62;
-        let val = libc::c_int::from(on);
-        let ret = unsafe {
-            // SAFETY: the fd is open for the borrow of `socket`, and `val` is an
-            // initialized c_int that outlives the call with its exact size passed.
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                IPV6_DONTFRAG,
-                &val as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&val) as libc::socklen_t,
-            )
-        };
-        if ret != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    } else {
-        // IP_MTU_DISCOVER = 10, IP_PMTUDISC_DO = 2, IP_PMTUDISC_DONT = 0 on Linux
-        const IP_MTU_DISCOVER: libc::c_int = 10;
-        const IP_PMTUDISC_DO: libc::c_int = 2;
-        let val: libc::c_int = if on { IP_PMTUDISC_DO } else { 0 };
-        let ret = unsafe {
-            // SAFETY: the fd is open for the borrow of `socket`, and `val` is an
-            // initialized c_int that outlives the call with its exact size passed.
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                IP_MTU_DISCOVER,
-                &val as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&val) as libc::socklen_t,
-            )
-        };
-        if ret != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        return unix_setsockopt(
+            socket,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_DONTFRAG,
+            libc::c_int::from(on),
+        );
     }
-    Ok(())
-}
-
-/// Set (`on`) or clear the Don't Fragment flag for Path MTU Discovery (NetBSD)
-/// - IPv4: Setting returns an error (NetBSD lacks IP_DONTFRAG; PMTUD unsupported for IPv4)
-/// - IPv6: Sets IPV6_DONTFRAG = 1 or 0
-#[cfg(target_os = "netbsd")]
-pub fn set_dont_fragment(socket: &Socket, ipv6: bool, on: bool) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    if ipv6 {
-        const IPV6_DONTFRAG: libc::c_int = 62;
-        let val = libc::c_int::from(on);
-        let ret = unsafe {
-            // SAFETY: the fd is open for the borrow of `socket`, and `val` is an
-            // initialized c_int that outlives the call with its exact size passed.
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                IPV6_DONTFRAG,
-                &val as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&val) as libc::socklen_t,
-            )
+    #[cfg(target_os = "linux")]
+    {
+        let val = if on {
+            libc::IP_PMTUDISC_DO
+        } else {
+            libc::IP_PMTUDISC_DONT
         };
-        if ret != 0 {
-            return Err(std::io::Error::last_os_error().into());
+        unix_setsockopt(socket, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, val)
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        let val = libc::c_int::from(on);
+        unix_setsockopt(socket, libc::IPPROTO_IP, libc::IP_DONTFRAG, val)
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        if !on {
+            return Ok(());
         }
-        Ok(())
-    } else if !on {
-        Ok(())
-    } else {
         // IPv4: NetBSD has no IP_DONTFRAG — return error so PMTUD callers don't
         // proceed thinking DF is set (packets would fragment instead of triggering
         // ICMP Frag Needed, producing bogus MTU results)
@@ -391,52 +349,28 @@ pub fn set_dont_fragment(socket: &Socket, ipv6: bool, on: bool) -> Result<()> {
     }
 }
 
-/// Set (`on`) or clear the Don't Fragment flag for Path MTU Discovery (macOS/FreeBSD)
-/// - IPv4: Sets IP_DONTFRAG = 1 or 0
-/// - IPv6: Sets IPV6_DONTFRAG = 1 or 0
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
-pub fn set_dont_fragment(socket: &Socket, ipv6: bool, on: bool) -> Result<()> {
+/// `setsockopt` with a `c_int` value, for Unix options socket2 doesn't expose.
+#[cfg(unix)]
+fn unix_setsockopt(
+    socket: &Socket,
+    level: libc::c_int,
+    name: libc::c_int,
+    val: libc::c_int,
+) -> Result<()> {
     use std::os::unix::io::AsRawFd;
-
-    // Platform-specific constants
-    #[cfg(target_os = "macos")]
-    const IP_DONTFRAG: libc::c_int = 28;
-    #[cfg(target_os = "freebsd")]
-    const IP_DONTFRAG: libc::c_int = 67;
-    // IPV6_DONTFRAG = 62 on both macOS and FreeBSD
-    const IPV6_DONTFRAG: libc::c_int = 62;
-
-    let val = libc::c_int::from(on);
-    if ipv6 {
-        let ret = unsafe {
-            // SAFETY: the fd is open for the borrow of `socket`, and `val` is an
-            // initialized c_int that outlives the call with its exact size passed.
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                IPV6_DONTFRAG,
-                &val as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&val) as libc::socklen_t,
-            )
-        };
-        if ret != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    } else {
-        let ret = unsafe {
-            // SAFETY: the fd is open for the borrow of `socket`, and `val` is an
-            // initialized c_int that outlives the call with its exact size passed.
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                IP_DONTFRAG,
-                &val as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&val) as libc::socklen_t,
-            )
-        };
-        if ret != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+    // SAFETY: the fd is open for the borrow of `socket`, and `val` is an
+    // initialized c_int that outlives the call with its exact size passed.
+    let ret = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&val as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
 }
@@ -502,48 +436,21 @@ pub struct RecvResult {
 /// This allows recvmsg() to return the TTL of received packets in ancillary data
 #[cfg(unix)]
 pub fn enable_recv_ttl(socket: &Socket, ipv6: bool) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    // Platform-specific constants
-    #[cfg(target_os = "linux")]
-    const IP_RECVTTL: libc::c_int = 12;
-    #[cfg(target_os = "linux")]
-    const IPV6_RECVHOPLIMIT: libc::c_int = 51;
-    #[cfg(target_os = "macos")]
-    const IP_RECVTTL: libc::c_int = 24;
-    #[cfg(target_os = "macos")]
-    const IPV6_RECVHOPLIMIT: libc::c_int = 37;
-    #[cfg(target_os = "freebsd")]
-    const IP_RECVTTL: libc::c_int = 65;
-    #[cfg(target_os = "freebsd")]
-    const IPV6_RECVHOPLIMIT: libc::c_int = 37;
+    // libc has neither constant for NetBSD, and socket2 has no IPV6_RECVHOPLIMIT there.
     #[cfg(target_os = "netbsd")]
     const IP_RECVTTL: libc::c_int = 23;
     #[cfg(target_os = "netbsd")]
     const IPV6_RECVHOPLIMIT: libc::c_int = 37;
+    #[cfg(not(target_os = "netbsd"))]
+    use libc::IP_RECVTTL;
 
-    let (level, optname) = if ipv6 {
-        (libc::IPPROTO_IPV6, IPV6_RECVHOPLIMIT)
-    } else {
-        (libc::IPPROTO_IP, IP_RECVTTL)
-    };
-
-    let val: libc::c_int = 1;
-    let ret = unsafe {
-        // SAFETY: the fd is open for the borrow of `socket`, and `val` is an
-        // initialized c_int that outlives the call with its exact size passed.
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            level,
-            optname,
-            &val as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&val) as libc::socklen_t,
-        )
-    };
-    if ret != 0 {
-        return Err(std::io::Error::last_os_error().into());
+    if ipv6 {
+        #[cfg(target_os = "netbsd")]
+        return unix_setsockopt(socket, libc::IPPROTO_IPV6, IPV6_RECVHOPLIMIT, 1);
+        #[cfg(not(target_os = "netbsd"))]
+        return Ok(socket.set_recv_hoplimit_v6(true)?);
     }
-    Ok(())
+    unix_setsockopt(socket, libc::IPPROTO_IP, IP_RECVTTL, 1)
 }
 
 /// Receive ICMP packet with response TTL from control message
@@ -803,9 +710,65 @@ pub fn create_recv_socket_with_interface(
     Ok(socket_info)
 }
 
+/// Reads back a `c_int` socket option.
+#[cfg(all(test, unix))]
+pub(crate) fn getsockopt_int(
+    socket: &Socket,
+    level: libc::c_int,
+    name: libc::c_int,
+) -> libc::c_int {
+    use std::os::unix::io::AsRawFd;
+    let mut val: libc::c_int = -1;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: valid fd for the borrow; `val` and `len` are live, correctly sized out-params.
+    let ret = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&mut val as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+    val
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads back the options set through `unix_setsockopt`; guards the per-platform
+    /// constants. UDP sockets accept them all, so no raw socket is needed.
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_socket_options_readback() {
+        let v4 = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        #[cfg(target_os = "linux")]
+        let (df, df_on) = (libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_DO);
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let (df, df_on) = (libc::IP_DONTFRAG, 1);
+        #[cfg(not(target_os = "netbsd"))]
+        for (on, want) in [(true, df_on), (false, 0)] {
+            set_dont_fragment(&v4, false, on).unwrap();
+            assert_eq!(getsockopt_int(&v4, libc::IPPROTO_IP, df), want);
+        }
+        enable_recv_ttl(&v4, false).unwrap();
+        #[cfg(not(target_os = "netbsd"))]
+        assert_eq!(getsockopt_int(&v4, libc::IPPROTO_IP, libc::IP_RECVTTL), 1);
+
+        let Ok(v6) = Socket::new(Domain::IPV6, Type::DGRAM, None) else {
+            return; // no IPv6 in this environment
+        };
+        for on in [true, false] {
+            set_dont_fragment(&v6, true, on).unwrap();
+            let got = getsockopt_int(&v6, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG);
+            assert_eq!(got, i32::from(on));
+        }
+        enable_recv_ttl(&v6, true).unwrap();
+        #[cfg(not(target_os = "netbsd"))]
+        assert!(v6.recv_hoplimit_v6().unwrap());
+    }
 
     #[test]
     fn test_probe_id_encoding() {

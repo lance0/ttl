@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use crate::lookup::sanitize_display;
-use crate::state::{ResponderStats, Session};
+use crate::state::{Hop, ResponderStats, Session};
 
 /// Width of the Host column; longer hostnames are cut with an ellipsis.
 const HOST_WIDTH: usize = 46;
@@ -28,7 +28,7 @@ pub fn generate_report<W: Write>(session: &Session, mut writer: W) -> std::io::R
     writeln!(
         writer,
         "Started: {}",
-        session.started_at.format("%Y-%m-%d %H:%M:%S UTC")
+        session.started_at.strftime("%Y-%m-%d %H:%M:%S UTC")
     )?;
     if let Some(ref iface) = session.config.interface {
         let safe_iface = sanitize_display(iface);
@@ -55,7 +55,8 @@ pub fn generate_report<W: Write>(session: &Session, mut writer: W) -> std::io::R
             if let Some(ref hostname) = stats.hostname {
                 // Shorten the hostname, never the IP (at most 39 chars)
                 let ip = stats.ip.to_string();
-                format!("{} ({})", fit(hostname, HOST_WIDTH - ip.len() - 3), ip)
+                let hostname = sanitize_display(hostname);
+                format!("{} ({})", fit(&hostname, HOST_WIDTH - ip.len() - 3), ip)
             } else {
                 stats.ip.to_string()
             }
@@ -102,8 +103,50 @@ pub fn generate_report<W: Write>(session: &Session, mut writer: W) -> std::io::R
         for stats in responders {
             write_extensions(&mut writer, stats)?;
         }
+        write_flows(&mut writer, hop, session.config.src_port_base)?;
     }
 
+    Ok(())
+}
+
+/// Every flow at a hop where at least one is clearly worse than the rest, so
+/// the reader can compare them. Prints nothing for other hops.
+fn write_flows<W: Write>(writer: &mut W, hop: &Hop, src_port_base: u16) -> std::io::Result<()> {
+    let outliers = hop.flow_outliers();
+    if outliers.is_empty() {
+        return Ok(());
+    }
+    let mut flows: Vec<_> = hop.flow_paths.iter().collect();
+    flows.sort_by_key(|(id, _)| **id);
+    for (&id, flow) in flows {
+        let loss = if flow.completed() > 0 {
+            format!("{:.1}%", flow.loss_pct())
+        } else {
+            "-".into()
+        };
+        let avg = flow.avg_rtt().map_or_else(
+            || "-".into(),
+            |d| format!("{:.1}ms", d.as_secs_f64() * 1000.0),
+        );
+        let responder = flow
+            .primary_responder
+            .map_or_else(|| "-".into(), |ip| ip.to_string());
+        let marker = outliers
+            .iter()
+            .find(|o| o.flow_id == id)
+            .map(|o| format!("  <- {}", o.label()))
+            .unwrap_or_default();
+        writeln!(
+            writer,
+            "     Flow {:<2} [port {}]: loss {:>6}, avg {:>8}, {}{}",
+            id,
+            u32::from(src_port_base) + u32::from(id),
+            loss,
+            avg,
+            responder,
+            marker
+        )?;
+    }
     Ok(())
 }
 
@@ -180,6 +223,18 @@ mod tests {
             Target::new("example.test".into(), "192.0.2.10".parse().unwrap()),
             Config::default(),
         )
+    }
+
+    #[test]
+    fn saved_hostname_control_characters_are_stripped() {
+        let mut session = session();
+        let hop = session.hop_mut(1).unwrap();
+        hop.record_sent();
+        hop.record_response("192.0.2.1".parse().unwrap(), Duration::from_millis(5));
+        hop.responders.values_mut().next().unwrap().hostname =
+            Some("a\u{1b}b\u{7}c\u{9b}d\ne".into());
+        let report = generate_report_string(&session);
+        assert!(report.contains("abcde (192.0.2.1)"), "{report:?}");
     }
 
     #[test]
@@ -295,6 +350,55 @@ mod tests {
         assert!(!text.contains('\x1b'));
     }
 
+    /// Report for one hop with four flows; flow 2 loses `lost` of its 40 probes.
+    fn flow_report(lost: u32) -> String {
+        let mut session = session();
+        let ip = "192.0.2.1".parse().unwrap();
+        let hop = session.hop_mut(1).unwrap();
+        for i in 0..40 {
+            for flow in 0..4 {
+                hop.record_sent();
+                hop.record_flow_sent(flow);
+                if flow == 2 && i < lost {
+                    hop.record_timeout();
+                    hop.record_flow_timeout(flow);
+                } else {
+                    hop.record_response(ip, Duration::from_millis(5));
+                    hop.record_flow_response(flow, ip, Duration::from_millis(5));
+                }
+            }
+        }
+        generate_report_string(&session)
+    }
+
+    #[test]
+    fn report_lists_all_flows_when_one_is_flagged() {
+        let report = flow_report(20);
+        let flows: Vec<_> = report.lines().filter(|l| l.contains("Flow ")).collect();
+        assert_eq!(
+            flows,
+            [
+                "     Flow 0  [port 50000]: loss   0.0%, avg    5.0ms, 192.0.2.1",
+                "     Flow 1  [port 50001]: loss   0.0%, avg    5.0ms, 192.0.2.1",
+                "     Flow 2  [port 50002]: loss  50.0%, avg    5.0ms, 192.0.2.1  <- lossy",
+                "     Flow 3  [port 50003]: loss   0.0%, avg    5.0ms, 192.0.2.1",
+            ]
+        );
+        // No reply on the bad flow: no RTT and no responder to show.
+        let report = flow_report(40);
+        assert!(
+            report.contains("Flow 2  [port 50002]: loss 100.0%, avg        -, -  <- lossy"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn report_omits_flows_when_none_is_flagged() {
+        let report = flow_report(1);
+        assert!(report.contains("192.0.2.1"));
+        assert!(!report.contains("Flow "), "{report}");
+    }
+
     #[test]
     fn report_without_extensions_has_no_extra_rows() {
         let mut session = session();
@@ -306,5 +410,16 @@ mod tests {
         assert!(!report.contains("MPLS ["));
         assert!(report.contains("192.0.2.1"));
         assert!(report.contains("5.0ms"));
+    }
+
+    #[test]
+    fn started_line_is_utc_whole_seconds() {
+        let mut session = session();
+        session.started_at = "2026-01-02T03:04:05.273423980Z".parse().unwrap();
+        let report = generate_report_string(&session);
+        assert_eq!(
+            report.lines().nth(1),
+            Some("Started: 2026-01-02 03:04:05 UTC")
+        );
     }
 }

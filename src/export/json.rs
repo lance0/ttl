@@ -18,7 +18,7 @@ pub fn export_json_string(session: &Session) -> Result<String> {
 /// Export session to file with auto-generated name.
 /// The target name is sanitized to prevent path traversal.
 pub fn export_json_file(session: &Session) -> Result<String> {
-    let timestamp = session.started_at.format("%Y%m%d-%H%M%S");
+    let timestamp = session.started_at.strftime("%Y%m%d-%H%M%S");
     let target = sanitize_filename(&session.target.original);
     let filename = format!("ttl-{}-{}.json", target, timestamp);
 

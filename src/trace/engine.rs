@@ -1785,7 +1785,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn pmtud_probe_leaves_shared_socket_without_dontfrag() {
-        use std::os::unix::io::AsRawFd;
         let Ok(socket) = Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None) else {
             return; // no IPv6 in this environment
         };
@@ -1813,19 +1812,7 @@ mod tests {
             .send_pmtud_probe_icmp(&socket, 1, 1280, 0, target)
             .await;
 
-        let mut val: libc::c_int = -1;
-        let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
-        // SAFETY: valid fd for the borrow; `val` and `len` are live, correctly sized out-params.
-        let ret = unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                62, // IPV6_DONTFRAG
-                (&mut val as *mut libc::c_int).cast(),
-                &mut len,
-            )
-        };
-        assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+        let val = crate::probe::getsockopt_int(&socket, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG);
         assert_eq!(val, 0, "IPV6_DONTFRAG left set on the shared send socket");
     }
 }

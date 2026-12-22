@@ -119,7 +119,7 @@ Per-target session containing:
 
 Per-hop statistics:
 - `responders: HashMap<IpAddr, ResponderStats>` - Per-IP stats for ECMP, each with RTT/jitter stats, the last 256 RTT samples for percentiles, enrichment, MPLS labels, and RFC 5837 interface data
-- `flow_paths: HashMap<u8, FlowPathStats>` - Per-flow stats for Paris traceroute
+- `flow_paths: HashMap<u8, FlowPathStats>` - Per-flow loss, RTT, and responders for Paris traceroute
 - `nat_info`, `rate_limit`, `route_changes`, `asymmetry`, `ttl_manip` - Detection state
 
 ### PendingMap (`trace/pending.rs`)
