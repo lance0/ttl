@@ -18,6 +18,10 @@ const MAX_MSG_BYTES: usize = 2048;
 /// moves during discovery cannot flood the terminal.
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Time past the probe timeout for the receiver to count the last timeouts.
+/// Shorter than the 500 ms after which a finished `-c` run closes the TUI.
+const SETTLE_MARGIN: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -137,22 +141,19 @@ impl ProgramStatus {
         }
     }
 
-    /// Last report of the run: keep a finished result, otherwise clear.
-    pub fn finish(&mut self, out: &mut impl Write, report: Report) {
-        let report = if report.state == State::Done {
-            report
-        } else {
-            Report::new(State::Clear, "")
-        };
-        if self.enabled && self.last.as_ref().is_none_or(|(last, _)| *last != report) {
-            send(out, &report);
+    /// End of the run: keep a finished result, otherwise clear. The last report
+    /// decides, not the sessions: quitting makes the receivers count probes
+    /// still in flight as timeouts, which would look like a settled run.
+    pub fn finish(&mut self, out: &mut impl Write) {
+        let last = self.last.take();
+        if last.is_some_and(|(report, _)| report.state != State::Done) {
+            send(out, &Report::new(State::Clear, ""));
         }
     }
 }
 
-/// What the run is doing now. `exiting` accepts a completed `-c` run even when
-/// some probes were never accounted for.
-pub fn current(sessions: &SessionMap, replay: Option<&ReplayState>, exiting: bool) -> Report {
+/// What the run is doing now.
+pub fn current(sessions: &SessionMap, replay: Option<&ReplayState>) -> Report {
     let sessions = sessions.read();
     let all = |f: fn(&Session) -> bool| sessions.values().all(|s| f(&s.read()));
     let single = (sessions.len() == 1)
@@ -200,7 +201,7 @@ pub fn current(sessions: &SessionMap, replay: Option<&ReplayState>, exiting: boo
         );
     }
     // After the last round, replies can still arrive until the probe timeout.
-    if all(rounds_done) && (exiting || all(|s| s.hops.iter().all(settled))) {
+    if all(rounds_done) && all(settled) {
         return Report::new(
             State::Done,
             match single {
@@ -242,9 +243,12 @@ fn rounds_done(session: &Session) -> bool {
         .is_some_and(|count| session.rounds_completed >= count)
 }
 
-/// Every probe sent to this hop was answered or timed out.
-fn settled(hop: &crate::state::Hop) -> bool {
-    hop.sent <= hop.received + hop.timeouts
+/// Every probe was answered or timed out. The counts can miss an outcome (a
+/// stats reset during a send), so past the probe timeout nothing is in flight.
+fn settled(session: &Session) -> bool {
+    let counted = |h: &crate::state::Hop| h.sent <= h.received + h.timeouts;
+    let expired = |at: Instant| at.elapsed() >= session.config.timeout + SETTLE_MARGIN;
+    session.hops.iter().all(counted) || session.last_round_at.is_some_and(expired)
 }
 
 /// `8.8.8.8 · 11 hops`: up to the destination, or to the farthest hop that
@@ -263,7 +267,10 @@ fn trace_label(session: &Session) -> String {
 fn summary(session: &Session) -> String {
     let mut text = trace_label(session);
     let Some(hop) = session.dest_ttl.and_then(|ttl| session.hop(ttl)) else {
-        text.push_str(" · destination not reached");
+        // Nothing is known right after a stats reset.
+        if session.total_sent > 0 {
+            text.push_str(" · destination not reached");
+        }
         return text;
     };
     let _ = write!(text, " · {:.1}% loss", hop.loss_pct());
@@ -316,13 +323,16 @@ mod tests {
         f(&mut sessions.read()[&ip.parse::<IpAddr>().unwrap()].write());
     }
 
+    /// What quitting sends after the current state was reported.
     fn finish(sessions: &SessionMap, replay: Option<&ReplayState>) -> String {
         let mut status = ProgramStatus {
             enabled: true,
             last: None,
         };
         let mut out = Vec::new();
-        status.finish(&mut out, current(sessions, replay, true));
+        status.update(&mut out, current(sessions, replay), Instant::now());
+        out.clear();
+        status.finish(&mut out);
         String::from_utf8(out).unwrap()
     }
 
@@ -379,22 +389,22 @@ mod tests {
     fn live_trace_states() {
         let ip = "8.8.8.8";
         let empty = sessions(&[], None);
-        assert_eq!(current(&empty, None, false).state, State::Idle);
+        assert_eq!(current(&empty, None).state, State::Idle);
         assert_eq!(finish(&empty, None), CLEAR);
 
         let map = sessions(&[ip], None);
         let working = report(State::Working, None, "8.8.8.8 · 2 hops");
-        assert_eq!(current(&map, None, false), working);
+        assert_eq!(current(&map, None), working);
         assert_eq!(finish(&map, None), CLEAR);
 
         edit(&map, ip, |s| s.paused = true);
         let paused = report(State::Idle, None, "Paused");
-        assert_eq!(current(&map, None, false), paused);
+        assert_eq!(current(&map, None), paused);
         assert_eq!(finish(&map, None), CLEAR, "quit while paused");
 
         // A loaded file has no live clock and nothing running.
         edit(&map, ip, |s| s.started_instant = None);
-        assert_eq!(current(&map, None, false).state, State::Idle);
+        assert_eq!(current(&map, None).state, State::Idle);
         assert_eq!(finish(&map, None), CLEAR);
     }
 
@@ -404,14 +414,14 @@ mod tests {
         let map = sessions(&[ip], Some(3));
         edit(&map, ip, |s| s.rounds_completed = 2);
         assert_eq!(
-            current(&map, None, false),
+            current(&map, None),
             report(State::Working, Some(66), "8.8.8.8 · 2 hops")
         );
         assert_eq!(finish(&map, None), CLEAR, "quit before the count");
 
         // A stats reset must not take the engine's rounds back.
         edit(&map, ip, |s| s.reset_stats());
-        assert_eq!(current(&map, None, false).progress, Some(66));
+        assert_eq!(current(&map, None).progress, Some(66));
 
         let map = sessions(&[ip], Some(3));
         edit(&map, ip, |s| {
@@ -419,14 +429,57 @@ mod tests {
             s.hop_mut(1).unwrap().record_sent();
         });
         assert_eq!(
-            current(&map, None, false).progress,
+            current(&map, None).progress,
             Some(100),
             "a probe is still in flight"
         );
+        assert_eq!(finish(&map, None), CLEAR, "quit before the run settles");
         edit(&map, ip, |s| s.hop_mut(1).unwrap().record_timeout());
         let done = report(State::Done, None, "8.8.8.8 · 2 hops · 0.0% loss · 14.2 ms");
-        assert_eq!(current(&map, None, false), done);
-        assert_eq!(finish(&map, None), encode(&done));
+        assert_eq!(current(&map, None), done);
+        assert_eq!(finish(&map, None), "", "the result is kept");
+    }
+
+    /// Quitting cancels the receivers, which count probes in flight as
+    /// timeouts. That must not turn an unfinished run into a finished one.
+    #[test]
+    fn timeouts_flushed_by_the_quit_do_not_finish_the_run() {
+        let ip = "8.8.8.8";
+        let map = sessions(&[ip], Some(1));
+        edit(&map, ip, |s| {
+            s.record_round();
+            s.hop_mut(1).unwrap().record_sent();
+        });
+        let mut status = ProgramStatus {
+            enabled: true,
+            last: None,
+        };
+        let mut out = Vec::new();
+        status.update(&mut out, current(&map, None), Instant::now());
+        edit(&map, ip, |s| s.hop_mut(1).unwrap().record_timeout());
+        assert_eq!(current(&map, None).state, State::Done);
+        out.clear();
+        status.finish(&mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), CLEAR);
+    }
+
+    /// A stats reset during a send leaves a probe that never gets an outcome.
+    #[test]
+    fn a_lost_outcome_does_not_hold_back_the_result() {
+        let ip = "8.8.8.8";
+        let map = sessions(&[ip], Some(1));
+        edit(&map, ip, |s| {
+            s.config.timeout = Duration::from_secs(60);
+            s.record_round();
+            s.hop_mut(1).unwrap().record_sent();
+        });
+        assert_eq!(current(&map, None).state, State::Working);
+        edit(&map, ip, |s| s.config.timeout = Duration::ZERO);
+        std::thread::sleep(SETTLE_MARGIN);
+        assert_eq!(current(&map, None).state, State::Done);
+        // A reset after the last round leaves nothing to say about the path.
+        edit(&map, ip, |s| s.reset_stats());
+        assert_eq!(current(&map, None), report(State::Done, None, ip));
     }
 
     #[test]
@@ -435,18 +488,18 @@ mod tests {
         let map = sessions(&[a, b], Some(4));
         edit(&map, a, |s| s.rounds_completed = 4);
         assert_eq!(
-            current(&map, None, false),
+            current(&map, None),
             report(State::Working, Some(50), "2 targets")
         );
         // Pausing one target leaves the other probing; `a` is already done.
         edit(&map, a, |s| s.paused = true);
-        assert_eq!(current(&map, None, false).state, State::Working);
+        assert_eq!(current(&map, None).state, State::Working);
         edit(&map, a, |s| s.paused = false);
         edit(&map, b, |s| s.paused = true);
-        assert_eq!(current(&map, None, false).state, State::Idle);
+        assert_eq!(current(&map, None).state, State::Idle);
         edit(&map, b, |s| s.rounds_completed = 4);
         assert_eq!(
-            current(&map, None, false),
+            current(&map, None),
             report(State::Done, None, "2 targets · 2 reached")
         );
     }
@@ -456,17 +509,17 @@ mod tests {
         let ip = "8.8.8.8";
         let map = sessions(&[ip], None);
         edit(&map, ip, |s| s.pmtud = Some(PmtudState::new(false, false)));
-        assert_eq!(current(&map, None, false).state, State::Working);
+        assert_eq!(current(&map, None).state, State::Working);
         edit(&map, ip, |s| {
             let pmtud = s.pmtud.as_mut().unwrap();
             pmtud.phase = PmtudPhase::Complete;
             pmtud.discovered_mtu = Some(1492);
         });
         let done = report(State::Done, None, "Path MTU 1492");
-        assert_eq!(current(&map, None, false), done);
+        assert_eq!(current(&map, None), done);
         edit(&map, ip, |s| s.paused = true);
-        assert_eq!(current(&map, None, false), done);
-        assert_eq!(finish(&map, None), encode(&done));
+        assert_eq!(current(&map, None), done);
+        assert_eq!(finish(&map, None), "", "the result is kept");
         // `r` starts a new search.
         edit(&map, ip, |s| s.reset_stats());
         assert_eq!(finish(&map, None), CLEAR);
@@ -485,19 +538,20 @@ mod tests {
             }],
             0.1,
         );
-        let playing = current(&map, Some(&replay), false);
+        let playing = current(&map, Some(&replay));
         assert_eq!((playing.state, playing.progress), (State::Working, Some(0)));
         assert_eq!(finish(&map, Some(&replay)), CLEAR);
         replay.paused = true;
         assert_eq!(
-            current(&map, Some(&replay), false),
+            current(&map, Some(&replay)),
             report(State::Idle, None, "Paused")
         );
         assert_eq!(finish(&map, Some(&replay)), CLEAR);
         // Seeking to the end pauses and finishes at once.
         replay.finished = true;
         let done = report(State::Done, None, "Replay complete");
-        assert_eq!(finish(&map, Some(&replay)), encode(&done));
+        assert_eq!(current(&map, Some(&replay)), done);
+        assert_eq!(finish(&map, Some(&replay)), "");
     }
 
     #[test]
@@ -530,13 +584,13 @@ mod tests {
         let done = report(State::Done, None, "Replay complete");
         status.update(&mut out, done.clone(), Instant::now());
         out.clear();
-        status.finish(&mut out, done.clone());
+        status.finish(&mut out);
         assert!(out.is_empty());
 
         // Disabled (stdout is not a terminal): nothing at all.
         let mut disabled = ProgramStatus::default();
-        disabled.update(&mut out, done.clone(), Instant::now());
-        disabled.finish(&mut out, done);
+        disabled.update(&mut out, done, Instant::now());
+        disabled.finish(&mut out);
         assert!(out.is_empty());
     }
 
@@ -560,6 +614,6 @@ mod tests {
             report(State::Working, None, "a"),
             Instant::now(),
         );
-        status.finish(&mut Broken, report(State::Working, None, "a"));
+        status.finish(&mut Broken);
     }
 }

@@ -418,7 +418,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
-                    self.state.write().rounds_completed = rounds_completed;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -599,7 +599,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
-                    self.state.write().rounds_completed = rounds_completed;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -761,7 +761,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
-                    self.state.write().rounds_completed = rounds_completed;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -911,7 +911,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
-                    self.state.write().rounds_completed = rounds_completed;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -1016,7 +1016,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
-                    self.state.write().rounds_completed = rounds_completed;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -1126,7 +1126,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
-                    self.state.write().rounds_completed = rounds_completed;
+                    self.state.write().record_round();
                 }
             }
         }

@@ -487,7 +487,7 @@ pub async fn run_tui(
     let event_rx = spawn_event_reader(tick_rate, cancel.clone());
     run_app(
         &mut terminal,
-        sessions.clone(),
+        sessions,
         targets,
         &mut ui_state,
         cancel.clone(),
@@ -500,8 +500,7 @@ pub async fn run_tui(
 
     drop(terminal);
     drop(restore_terminal);
-    let last = program_status::current(&sessions, ui_state.replay_state.as_ref(), true);
-    ui_state.program_status.finish(&mut stdout(), last);
+    ui_state.program_status.finish(&mut stdout());
     Ok(finish_tui(&mut ui_state, saved_prefs.clone(), args.theme.as_deref()).await)
 }
 
@@ -978,7 +977,7 @@ where
             last_draw = Some(fingerprint);
         }
         if frame_due {
-            let report = program_status::current(&sessions, ui_state.replay_state.as_ref(), false);
+            let report = program_status::current(&sessions, ui_state.replay_state.as_ref());
             ui_state
                 .program_status
                 .update(&mut stdout(), report, std::time::Instant::now());
