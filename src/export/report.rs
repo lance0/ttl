@@ -55,7 +55,8 @@ pub fn generate_report<W: Write>(session: &Session, mut writer: W) -> std::io::R
             if let Some(ref hostname) = stats.hostname {
                 // Shorten the hostname, never the IP (at most 39 chars)
                 let ip = stats.ip.to_string();
-                format!("{} ({})", fit(hostname, HOST_WIDTH - ip.len() - 3), ip)
+                let hostname = sanitize_display(hostname);
+                format!("{} ({})", fit(&hostname, HOST_WIDTH - ip.len() - 3), ip)
             } else {
                 stats.ip.to_string()
             }
@@ -180,6 +181,18 @@ mod tests {
             Target::new("example.test".into(), "192.0.2.10".parse().unwrap()),
             Config::default(),
         )
+    }
+
+    #[test]
+    fn saved_hostname_control_characters_are_stripped() {
+        let mut session = session();
+        let hop = session.hop_mut(1).unwrap();
+        hop.record_sent();
+        hop.record_response("192.0.2.1".parse().unwrap(), Duration::from_millis(5));
+        hop.responders.values_mut().next().unwrap().hostname =
+            Some("a\u{1b}b\u{7}c\u{9b}d\ne".into());
+        let report = generate_report_string(&session);
+        assert!(report.contains("abcde (192.0.2.1)"), "{report:?}");
     }
 
     #[test]

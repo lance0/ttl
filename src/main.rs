@@ -462,7 +462,23 @@ fn read_session_limited(reader: impl Read, max_bytes: u64) -> Result<Session> {
             "Session exceeds the replay size limit ({max_bytes} bytes); use --replay-size-limit <MiB> for a larger trusted recording"
         );
     }
-    parsed.context("Failed to parse session JSON")
+    parsed
+        .map_err(|error| anyhow::anyhow!(session_parse_error(&error)))
+        .context("Failed to parse session JSON")
+}
+
+/// Describe a session parse error for the terminal. serde quotes the offending
+/// value, and session files are shared, so that text is untrusted: strip control
+/// characters and cap its length, but keep the position at the end.
+fn session_parse_error(error: &serde_json::Error) -> String {
+    const MAX_CHARS: usize = 300;
+    let text = lookup::sanitize_display(&error.to_string());
+    let position = format!(" at line {} column {}", error.line(), error.column());
+    let detail = text.strip_suffix(&position).unwrap_or(&text);
+    match detail.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…{position}", &detail[..end]),
+        None => text,
+    }
 }
 
 /// Run diff mode - compare two saved sessions and print the differences
@@ -2102,5 +2118,45 @@ mod tests {
         assert!(error.to_string().contains("size limit"));
         assert_eq!(reader.position(), limit + 1);
         assert!(read_session_limited(b"{broken json}".as_slice(), 1000).is_err());
+    }
+
+    /// The full error chain for a session file whose protocol is `value`.
+    fn bad_protocol_error(value: &str) -> String {
+        let session = Session::new(
+            Target::new("example.test".into(), "192.0.2.1".parse().unwrap()),
+            Config::default(),
+        );
+        let mut json = serde_json::to_value(session).unwrap();
+        json["config"]["protocol"] = value.into();
+        let json = json.to_string();
+        let error = read_session_limited(json.as_bytes(), u64::MAX - 1).unwrap_err();
+        format!("{error:#}")
+    }
+
+    #[test]
+    fn session_parse_error_strips_control_characters() {
+        let error = bad_protocol_error("a\u{1b}b\u{7}c\u{9b}d\ne");
+        assert!(!error.contains(char::is_control), "{error:?}");
+        assert!(error.contains("unknown variant `abcde`"), "{error}");
+    }
+
+    #[test]
+    fn session_parse_error_caps_oversized_values_and_keeps_the_position() {
+        let error = bad_protocol_error(&"é".repeat(100_000));
+        assert!(error.chars().count() < 400, "{}", error.len());
+        let (_, position) = error.split_once("é… at line 1 column ").unwrap();
+        assert!(position.parse::<usize>().unwrap() > 100_000, "{position}");
+    }
+
+    #[test]
+    fn ordinary_session_parse_error_is_unchanged() {
+        let json = b"{broken json}".as_slice();
+        let expected = serde_json::from_slice::<Session>(json).unwrap_err();
+        let error = read_session_limited(json, 1000).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("Failed to parse session JSON: {expected}")
+        );
+        assert!(bad_protocol_error("bogus").contains("unknown variant `bogus`, expected"));
     }
 }
