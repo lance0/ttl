@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Dependency updates: `tokio` 1.54.2, `socket2` 0.6.7, `maxminddb` 0.34, `serde` 1.0.230, and `chrono` 0.4.46.
+
 ## [0.27.2] - 2026-12-08
 
 ### Fixed
