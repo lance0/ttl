@@ -243,12 +243,14 @@ fn rounds_done(session: &Session) -> bool {
         .is_some_and(|count| session.rounds_completed >= count)
 }
 
-/// Every probe was answered or timed out. The counts can miss an outcome (a
-/// stats reset during a send), so past the probe timeout nothing is in flight.
+/// Every probe was answered or timed out. Hop counts show that early, but they
+/// leave out MTU probes and can miss an outcome (a stats reset during a send).
+/// In those cases wait until the probe timeout has passed since the last round.
 fn settled(session: &Session) -> bool {
     let counted = |h: &crate::state::Hop| h.sent <= h.received + h.timeouts;
     let expired = |at: Instant| at.elapsed() >= session.config.timeout + SETTLE_MARGIN;
-    session.hops.iter().all(counted) || session.last_round_at.is_some_and(expired)
+    (session.pmtud.is_none() && session.hops.iter().all(counted))
+        || session.last_round_at.is_some_and(expired)
 }
 
 /// `8.8.8.8 · 11 hops`: up to the destination, or to the farthest hop that
@@ -461,6 +463,19 @@ mod tests {
         out.clear();
         status.finish(&mut out);
         assert_eq!(String::from_utf8(out).unwrap(), CLEAR);
+    }
+
+    /// Hop counts leave out MTU probes, so one can still bring a result.
+    #[test]
+    fn a_counted_pmtud_run_waits_for_its_last_mtu_probe() {
+        let ip = "8.8.8.8";
+        let map = sessions(&[ip], Some(1));
+        edit(&map, ip, |s| {
+            s.pmtud = Some(PmtudState::new(false, false));
+            s.record_round();
+        });
+        assert_eq!(current(&map, None).state, State::Working);
+        assert_eq!(finish(&map, None), CLEAR);
     }
 
     /// A stats reset during a send leaves a probe that never gets an outcome.
