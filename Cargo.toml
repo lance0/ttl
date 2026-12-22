@@ -52,7 +52,8 @@ ipnetwork = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
-chrono = { version = "0.4", features = ["serde"] }
+# UTC timestamps only, so no time zone database features
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 
 # Error handling
 anyhow = "1"

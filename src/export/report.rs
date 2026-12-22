@@ -28,7 +28,7 @@ pub fn generate_report<W: Write>(session: &Session, mut writer: W) -> std::io::R
     writeln!(
         writer,
         "Started: {}",
-        session.started_at.format("%Y-%m-%d %H:%M:%S UTC")
+        session.started_at.strftime("%Y-%m-%d %H:%M:%S UTC")
     )?;
     if let Some(ref iface) = session.config.interface {
         let safe_iface = sanitize_display(iface);
@@ -319,5 +319,16 @@ mod tests {
         assert!(!report.contains("MPLS ["));
         assert!(report.contains("192.0.2.1"));
         assert!(report.contains("5.0ms"));
+    }
+
+    #[test]
+    fn started_line_is_utc_whole_seconds() {
+        let mut session = session();
+        session.started_at = "2026-01-02T03:04:05.273423980Z".parse().unwrap();
+        let report = generate_report_string(&session);
+        assert_eq!(
+            report.lines().nth(1),
+            Some("Started: 2026-01-02 03:04:05 UTC")
+        );
     }
 }
