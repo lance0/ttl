@@ -1,6 +1,6 @@
 # ttl Roadmap
 
-Current release: **v0.27.2**. Changes since then are listed under [Unreleased](CHANGELOG.md#unreleased) in the changelog.
+Current release: **v0.28.0**. Changes since then are listed under [Unreleased](CHANGELOG.md#unreleased) in the changelog.
 
 ## Market Context
 
@@ -120,6 +120,16 @@ Current release: **v0.27.2**. Changes since then are listed under [Unreleased](C
 - [x] RFC 5837 interface and next-hop identification (#134, #137): Interface Information Objects in ICMP Time Exceeded / Destination Unreachable messages — ifIndex, IP, interface name, MTU for the incoming/outgoing/sub-IP/next-hop roles — parsed alongside RFC 4950 MPLS labels, shown in the hop detail view and JSON export. Validated against Arista EOS captures. Fixed the ICMPv6 RFC 4884 length field, which had blocked all ICMPv6 extensions.
 - [x] `scripts/fakertr`: a containerised fake RFC 5837 router for end-to-end smoke tests of the ICMP extension path with real packets
 - [x] Security: rustls 0.23.45 (RUSTSEC-2026-0285), maxminddb 0.31 (MMDB decode DoS hardening)
+
+---
+
+## Completed (v0.28.0)
+
+- [x] Per-flow loss and latency at each hop with `--flows`, marking flows clearly worse than the others (#201)
+- [x] The TUI reports progress and results to the terminal with OSC 7501 (#206)
+- [x] Security: session files can no longer send control characters to the terminal through parse errors or saved hostnames (#207)
+- [x] `chrono` replaced with `jiff`; session start times are now `jiff::Timestamp`, a breaking change for library users (#204)
+- [x] Repeated `setsockopt` code merged into one helper per OS family, with less `unsafe` (#205)
 
 ---
 

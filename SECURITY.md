@@ -23,5 +23,5 @@ Only the latest release is supported with security updates.
 
 | Version | Supported |
 |---------|-----------|
-| 0.27.x  | Yes       |
-| < 0.27  | No        |
+| 0.28.x  | Yes       |
+| < 0.28  | No        |

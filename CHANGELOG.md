@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-22
+
 ### Added
 - With `--flows`, the hop detail shows loss and average RTT for each flow and marks flows clearly worse than the others as `lossy` or `slow`, which can point to a bad LAG member or ECMP path. `--report` lists the flows at hops with a marked flow, and JSON `flow_paths` entries now include RTT data (issue #201).
 - The interactive TUI reports its status to the terminal with OSC 7501 (Program Status Protocol): working (with progress under `-c` and in replay), idle while paused, done with a one-line result, or error. Terminals that do not know the sequence ignore it, and other output modes never send it.
