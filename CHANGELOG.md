@@ -8,8 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Dependency updates: `tokio` 1.54.2, `socket2` 0.6.7, `maxminddb` 0.34, and `serde` 1.0.230.
+- Socket options now go through safe `socket2` methods or one `setsockopt` helper per OS family, which removes repeated `unsafe` blocks. No behavior change.
 - **`Session.started_at`, `SessionDiff.started_before`, and `SessionDiff.started_after` are now `jiff::Timestamp`** (breaking for library users) instead of `chrono::DateTime<Utc>`; ttl no longer depends on `chrono`.
 - Start times in JSON output drop trailing zeros from fractional seconds (`10:48:42.12Z`, previously `10:48:42.120Z`). Saved sessions still load in both directions between this version and older ones, and report and diff text is unchanged. A session file with a start time after `9999-12-30T22:00:00.999999999Z` is now refused as invalid.
+
+### Security
+- `--replay` and `--diff` no longer pass control characters from a session file to the terminal through parse errors, and `--replay --report` and `--csv` no longer do so through saved hostnames. A crafted file could previously send terminal escape sequences. Parse errors that quote a very long value are now shortened.
 
 ## [0.27.2] - 2026-12-08
 
