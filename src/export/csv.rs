@@ -1,6 +1,7 @@
 use anyhow::Result;
 use std::io::Write;
 
+use crate::lookup::sanitize_display;
 use crate::state::Session;
 
 /// Export session to CSV format
@@ -71,7 +72,7 @@ pub fn export_csv<W: Write>(session: &Session, mut writer: W) -> Result<()> {
             "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{}",
             hop.ttl,
             ip,
-            escape_csv(&hostname),
+            escape_csv(&sanitize_display(&hostname)),
             hop.loss_pct(),
             hop.sent,
             hop.received,
@@ -206,6 +207,24 @@ mod tests {
         assert_eq!(fields.len(), parse_csv_row(header).len(), "{row}");
         let name = &fields[col_index(header, "hostname")];
         assert_eq!(name, "'=1+1.example", "{row}");
+    }
+
+    #[test]
+    fn test_csv_hostname_control_characters_are_stripped() {
+        let target = Target::new("test.com".into(), IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
+        let mut session = Session::new(target, Config::default());
+        let hop = session.hop_mut(1).unwrap();
+        hop.record_sent();
+        hop.record_response(
+            IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+            Duration::from_millis(5),
+        );
+        hop.responders.values_mut().next().unwrap().hostname =
+            Some("\u{1b}=a\u{7}b\u{9b}c\nd".to_string());
+        let mut buf = Vec::new();
+        export_csv(&session, &mut buf).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("1,9.9.9.9,'=abcd,"), "{output:?}");
     }
 
     #[test]

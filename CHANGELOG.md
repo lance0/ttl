@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `--replay` and `--diff` no longer pass control characters from a session file to the terminal through parse errors, and `--replay --report` and `--csv` no longer do so through saved hostnames. A crafted file could previously send terminal escape sequences. Parse errors that quote a very long value are now shortened.
+
 ## [0.27.2] - 2026-12-08
 
 ### Fixed
