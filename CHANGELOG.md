@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Socket options now go through safe `socket2` methods or one `setsockopt` helper per OS family, which removes repeated `unsafe` blocks. No behavior change.
+
 ## [0.27.2] - 2026-12-08
 
 ### Fixed
