@@ -25,6 +25,7 @@ use crate::prefs::{DisplayMode, Prefs};
 use crate::state::ProbeOutcome;
 use crate::state::{ProbeEvent, Session};
 use crate::trace::receiver::SessionMap;
+use crate::tui::program_status::{self, ProgramStatus};
 use crate::tui::theme::Theme;
 use crate::tui::views::{
     AddTargetRequest, HelpView, HopDetailView, MainView, SettingsState, SettingsView, TargetInfo,
@@ -137,6 +138,8 @@ pub struct UiState {
     pub update_check_locked: bool,
     /// Present only for live traces, including runs started with --no-dns.
     live_dns: Option<LiveDns>,
+    /// OSC 7501 reports to the terminal; the default sends nothing.
+    program_status: ProgramStatus,
 }
 
 impl UiState {
@@ -228,6 +231,7 @@ fn render_fingerprint(
         target_input,
         update_check_locked: _, // fixed for the whole run; settings.update_check is hashed
         live_dns,
+        program_status: _, // written outside the frame
     } = ui_state;
     let SettingsState {
         selected_section,
@@ -453,6 +457,7 @@ pub async fn run_tui(
         replay_state,
         update_check_locked,
         live_dns,
+        program_status: ProgramStatus::for_stdout(),
         ..Default::default()
     };
     let tick_rate = Duration::from_millis(16); // ~60fps for responsive per-probe updates
@@ -495,6 +500,7 @@ pub async fn run_tui(
 
     drop(terminal);
     drop(restore_terminal);
+    ui_state.program_status.finish(&mut stdout());
     Ok(finish_tui(&mut ui_state, saved_prefs.clone(), args.theme.as_deref()).await)
 }
 
@@ -578,7 +584,7 @@ fn format_replay_time(ms: u64) -> String {
 }
 
 /// Get the current adjusted elapsed time in replay milliseconds
-fn replay_current_ms(replay: &ReplayState) -> u64 {
+pub(super) fn replay_current_ms(replay: &ReplayState) -> u64 {
     if replay.paused {
         replay.paused_at_elapsed_ms
     } else if replay.finished {
@@ -969,6 +975,12 @@ where
                 })?;
             }
             last_draw = Some(fingerprint);
+        }
+        if frame_due {
+            let report = program_status::current(&sessions, ui_state.replay_state.as_ref());
+            ui_state
+                .program_status
+                .update(&mut stdout(), report, std::time::Instant::now());
         }
         // Input and cancellation wake immediately. Rendering stays capped at
         // the frame interval, so a burst changes state without drawing/sleeping

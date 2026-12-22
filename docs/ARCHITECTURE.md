@@ -38,6 +38,7 @@ src/
 │   └── ix.rs            # PeeringDB IX detection
 ├── tui/                 # Terminal user interface
 │   ├── app.rs           # TUI main loop and event handling
+│   ├── program_status.rs # OSC 7501 status reports to the terminal
 │   ├── theme.rs         # Color themes
 │   ├── views/           # Main table, hop detail, help, settings, target list, add-target input
 │   └── widgets/         # Custom widgets (sparkline)

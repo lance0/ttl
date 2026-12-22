@@ -1618,6 +1618,13 @@ pub struct Session {
     /// can skip snapshot+draw on ticks where nothing changed. Not serialized.
     #[serde(skip)]
     pub render_generation: u64,
+    /// Probe rounds the engine has sent, compared with `config.count` for `-c`
+    /// progress. A stats reset keeps it: the engine does not start over.
+    #[serde(skip)]
+    pub rounds_completed: u64,
+    /// When the engine finished sending the latest round.
+    #[serde(skip)]
+    pub last_round_at: Option<std::time::Instant>,
 }
 
 fn default_event_recording() -> bool {
@@ -1702,6 +1709,8 @@ impl Session {
             dropped_events: 0,
             record_events: true,
             render_generation: 0,
+            rounds_completed: 0,
+            last_round_at: None,
         }
     }
 
@@ -1795,6 +1804,12 @@ impl Session {
         }
     }
 
+    /// Note that the engine has sent a full round of probes.
+    pub fn record_round(&mut self) {
+        self.rounds_completed += 1;
+        self.last_round_at = Some(std::time::Instant::now());
+    }
+
     /// Reset all statistics while keeping the session structure
     pub fn reset_stats(&mut self) {
         self.total_sent = 0;
@@ -1860,6 +1875,8 @@ impl Session {
             dropped_events: self.dropped_events,
             record_events: self.record_events,
             render_generation: self.render_generation,
+            rounds_completed: self.rounds_completed,
+            last_round_at: self.last_round_at,
         }
     }
 

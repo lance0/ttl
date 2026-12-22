@@ -418,6 +418,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -598,6 +599,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -759,6 +761,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -908,6 +911,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -1012,6 +1016,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -1121,6 +1126,7 @@ impl ProbeEngine {
 
                     seq = seq.wrapping_add(1);
                     rounds_completed += 1;
+                    self.state.write().record_round();
                 }
             }
         }
@@ -1677,6 +1683,7 @@ mod tests {
             .expect("UDP probing over IPv6 loopback");
 
         assert_eq!(session.read().total_sent, 4, "2 rounds x 2 TTLs");
+        assert_eq!(session.read().rounds_completed, 2);
         assert!(!cancel.is_cancelled());
     }
 
